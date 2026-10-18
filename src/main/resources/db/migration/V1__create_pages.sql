@@ -1,5 +1,3 @@
--- DROP TABLE IF EXISTS pages CASCADE;
--- DROP TABLE IF EXISTS flyway_schema_history;
 CREATE TABLE pages(
     id  BIGSERIAL PRIMARY KEY ,
     url TEXT NOT NULL UNIQUE ,

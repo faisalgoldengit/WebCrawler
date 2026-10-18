@@ -15,7 +15,9 @@ object PageRepository {
             it[this.content] = content
         }
     }
-
+    suspend fun clearAll() = dbQuery {
+        TransactionManager.current().exec("TRUNCATE pages RESTART IDENTITY")
+    }
 
     suspend fun search(query:String,limit:Int=10):List<String> =dbQuery{
         val sql = """
