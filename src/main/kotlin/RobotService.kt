@@ -13,44 +13,25 @@ class RobotsTxtService(
     private val userAgent: String = "MyCrawlerBot"
 ) {
     private val parser = RobotTXTparser()
-    fun isPathAllowed(policy: RobotPolicy, path: String): Boolean {
-        // Convert robots.txt pattern to regex: * = wildcard, $ = end anchor
-        fun toRegex(pattern: String): Regex {
-            val hasEndAnchor = pattern.endsWith("/$")
-            val basepattern = if(hasEndAnchor) pattern.removeSuffix("/$") else pattern
-            val escaped = basepattern
-                .split("*")
-                .joinToString(".*") {
-                    if(it.isEmpty()) "" else Regex.escape(it)
-                }
-            val suffix = if(hasEndAnchor) "$" else ""
-            return Regex("^$escaped$suffix")
-        }
 
-        val matches = policy.rules.filter { toRegex(it.path).containsMatchIn(path) }
-        if (matches.isEmpty()) return true // no matching rule = allowed by default
-
-        // Longest path match wins (per spec); Allow wins ties over Disallow
-        val best = matches.maxByOrNull { it.path.length }!!
-        return best.allow
-    }
     suspend fun isAllowed(url: String): Boolean {
         val uri = java.net.URI(url)
         val domain = uri.host
         val path = uri.rawPath.ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
 
         val content = redis.getCachedRobotsTxt(domain) ?: fetchAndCache(domain)
-        val policy = parser.parse(content, userAgent)
-        return isPathAllowed(policy, path)
+        if(content==null) return true
+
+        return content.isPathAllowed(path)
     }
 
     suspend fun getCrawlDelayMs(domain: String): Long? {
         val content = redis.getCachedRobotsTxt(domain) ?: fetchAndCache(domain)
 
-        return parser.parse(content, userAgent).crawlDelayMs
+        return content?.crawlDelayMs?:500L
     }
 
-    private suspend fun fetchAndCache(domain: String): String {
+    private suspend fun fetchAndCache(domain: String): RobotPolicy? {
         val content = try {
             val resp = httpClient.get("https://$domain/robots.txt")
             when (resp.status.value) {
@@ -65,12 +46,13 @@ class RobotsTxtService(
         // On server error / timeout, spec says: be conservative.
         // Common practice: treat as temporarily disallowed with a SHORT TTL, so you retry soon
         // rather than caching "allow all" for 24h based on a fluke.
+        val policy = parser.parse(content?:"",userAgent)
         return if (content != null) {
-            redis.cacheRobotsTxt(domain, content, ttl = 86400)
-            content
+            redis.cacheRobotsTxt(domain, policy, ttl = 86400)
+            policy
         } else {
-            redis.cacheRobotsTxt(domain, "", ttl = 300) // short TTL retry
-            ""
+            redis.cacheRobotsTxt(domain, null, ttl = 300) // short TTL retry
+            null
         }
     }
 }
