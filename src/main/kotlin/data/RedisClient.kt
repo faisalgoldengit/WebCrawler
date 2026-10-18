@@ -4,6 +4,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import redis.clients.jedis.JedisPool
 import redis.clients.jedis.JedisPoolConfig
+import org.example.data.RobotPolicy
+import org.example.data.RobotTXTparser
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlin.math.exp
 
 class RedisClient{
@@ -46,15 +50,17 @@ class RedisClient{
         }
     }
 
-    suspend fun cacheRobotsTxt(domain:String,content:String,ttl:Long=86400)=withContext(Dispatchers.IO){
+    suspend fun cacheRobotsTxt(domain:String, policy: RobotPolicy?, ttl:Long=86400)=withContext(Dispatchers.IO){
+
+        val content = Json.encodeToString(policy)
         pool.resource.use { jedis ->
             jedis.setex("robots:$domain",ttl,content)
         }
     }
 
-    suspend fun getCachedRobotsTxt(domain:String):String?=withContext(Dispatchers.IO){
+    suspend fun getCachedRobotsTxt(domain:String): RobotPolicy?=withContext(Dispatchers.IO){
         pool.resource.use{jedis ->
-            jedis.get("robots:$domain")
+            Json.decodeFromString(jedis.get("robots:$domain"))
         }
 
     }

@@ -10,9 +10,9 @@ import org.jetbrains.exposed.sql.transactions.experimental.newSuspendedTransacti
 object DatabaseFactory {
     lateinit var db: Database
         private set
-
+    private lateinit var ds: HikariDataSource
     fun init(jdbcUrl: String, user: String, password: String, maxPool: Int = 20) {
-        val ds = HikariDataSource(HikariConfig().apply {
+        ds = HikariDataSource(HikariConfig().apply {
             this.jdbcUrl = jdbcUrl
             this.username = user
             this.password = password
@@ -25,6 +25,12 @@ object DatabaseFactory {
         Flyway.configure().dataSource(ds).load().migrate()
 
         db = Database.connect(ds)
+    }
+
+    fun close(){
+        if(::db.isInitialized && !ds.isClosed){
+            ds.close()
+        }
     }
 
     // Wrap suspend functions with this. It runs the block in a real DB transaction
