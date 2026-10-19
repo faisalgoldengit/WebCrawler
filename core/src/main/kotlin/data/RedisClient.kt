@@ -10,7 +10,17 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.math.exp
 
-class RedisClient{
+// Redis key names shared by the crawler and the API. They must match the literals used in
+// the crawler's Main.kt ("crawler:queue" / "visited:urls"), otherwise the API would push
+// seeds into a queue nobody reads.
+object RedisKeys {
+    const val QUEUE = "crawler:queue"
+    const val VISITED = "visited:urls"
+}
+
+// host/port default to localhost:6379 so the crawler's `RedisClient()` call behaves as before;
+// the API passes the values it read from REDIS_HOST / REDIS_PORT.
+class RedisClient(host: String = "localhost", port: Int = 6379){
     private val pool = JedisPool(
         JedisPoolConfig().apply {
             maxTotal = 32       // enough headroom for N workers doing brpop + concurrent ops
@@ -18,7 +28,7 @@ class RedisClient{
             minIdle = 4
             testOnBorrow = true
         },
-        "localhost", 6379
+        host, port
     )
 
     suspend fun pushUrl(queueKey:String,url: String)=withContext(Dispatchers.IO){
@@ -48,6 +58,11 @@ class RedisClient{
             jedis.scard("visited:urls")
 
         }
+    }
+
+    // Number of URLs currently waiting in the crawl queue (LLEN).
+    suspend fun queueSize(queueKey: String): Long = withContext(Dispatchers.IO) {
+        pool.resource.use { jedis -> jedis.llen(queueKey) }
     }
 
     suspend fun cacheRobotsTxt(domain:String, policy: RobotPolicy?, ttl:Long=86400)=withContext(Dispatchers.IO){
