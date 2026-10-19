@@ -1,0 +1,46 @@
+# Central list of dependency versions shared by every module (:core, :crawler, :api).
+# Modules reference these as libs.<alias>, e.g. libs.jedis or libs.ktor.client.core.
+[versions]
+kotlin = "2.2.20"
+ktor = "3.5.0"
+coroutines = "1.10.2"
+serialization = "1.9.0"
+exposed = "0.50.1"
+flyway = "10.15.0"
+testcontainers = "1.21.4"
+
+[libraries]
+# --- Ktor client (used by the crawler to fetch pages) ---
+ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+ktor-client-cio = { module = "io.ktor:ktor-client-cio", version.ref = "ktor" }
+ktor-client-mock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
+
+# --- Kotlin libraries ---
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
+
+# --- Crawling / parsing ---
+okhttp = { module = "com.squareup.okhttp3:okhttp", version = "4.12.0" }
+jsoup = { module = "org.jsoup:jsoup", version = "1.22.2" }
+
+# --- Storage ---
+jedis = { module = "redis.clients:jedis", version = "5.1.0" }
+postgresql = { module = "org.postgresql:postgresql", version = "42.7.3" }
+hikaricp = { module = "com.zaxxer:HikariCP", version = "5.1.0" }
+exposed-core = { module = "org.jetbrains.exposed:exposed-core", version.ref = "exposed" }
+exposed-jdbc = { module = "org.jetbrains.exposed:exposed-jdbc", version.ref = "exposed" }
+exposed-java-time = { module = "org.jetbrains.exposed:exposed-java-time", version.ref = "exposed" }
+flyway-core = { module = "org.flywaydb:flyway-core", version.ref = "flyway" }
+flyway-postgresql = { module = "org.flywaydb:flyway-database-postgresql", version.ref = "flyway" }
+
+# --- Logging ---
+slf4j-simple = { module = "org.slf4j:slf4j-simple", version = "2.0.13" }
+
+# --- Testing ---
+testcontainers-postgresql = { module = "org.testcontainers:postgresql", version.ref = "testcontainers" }
+testcontainers-junit = { module = "org.testcontainers:junit-jupiter", version.ref = "testcontainers" }
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }

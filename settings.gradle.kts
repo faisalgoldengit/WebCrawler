@@ -3,3 +3,8 @@ plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 rootProject.name = "WebCrawler"
+
+// Multi-module layout:
+//   :core    -> shared code: config, models, Postgres access (Exposed/Flyway/Hikari), Redis client
+//   :crawler -> the crawler process (workers, fetching, parsing); depends on :core
+include("core", "crawler")
