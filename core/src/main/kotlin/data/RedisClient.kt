@@ -75,7 +75,9 @@ class RedisClient(host: String = "localhost", port: Int = 6379){
 
     suspend fun getCachedRobotsTxt(domain:String): RobotPolicy?=withContext(Dispatchers.IO){
         pool.resource.use{jedis ->
-            Json.decodeFromString(jedis.get("robots:$domain"))
+            // Cache miss -> jedis returns null; return null so the caller fetches robots.txt.
+            // (A cached "null" string, stored after a failed fetch, still decodes to null.)
+            jedis.get("robots:$domain")?.let { Json.decodeFromString<RobotPolicy?>(it) }
         }
 
     }
