@@ -20,7 +20,8 @@ data class Config(
         fun fromEnv() = Config(
             dbUrl      = env("DB_URL", "jdbc:postgresql://localhost:5432/crawler"),
             dbUser     = env("DB_USER", "postgres"),
-            dbPassword = env("DB_PASSWORD"),                         // no default: must be set
+//            dbPassword = env("DB_PASSWORD"),                         // no default: must be set
+            dbPassword = env("DB_PASSWORD", "postgres"),
             redisHost  = env("REDIS_HOST", "localhost"),
             redisPort  = env("REDIS_PORT", "6379").toInt(),
             seedUrl    = env("SEED_URL", "https://quotes.toscrape.com/"),

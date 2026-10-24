@@ -47,8 +47,7 @@ class PostgresSearchRepository(private val dataSource: DataSource) : SearchRepos
 
     private fun findHits(conn: java.sql.Connection, query: String, limit: Int, offset: Int): List<SearchHit> =
         conn.prepareStatement(SEARCH_SQL).use { stmt ->
-            // Values are bound to the `?` placeholders, never concatenated into the SQL string,
-            // so user input cannot change the query (no SQL injection).
+
             stmt.setString(1, query)
             stmt.setInt(2, limit)
             stmt.setInt(3, offset)
@@ -69,19 +68,22 @@ class PostgresSearchRepository(private val dataSource: DataSource) : SearchRepos
         }
 
     private companion object {
-        // plainto_tsquery turns free text like "life love" into 'life' & 'love' (stemmed, stop
-        // words removed). Unlike to_tsquery it never fails on user punctuation such as "&" or "!".
+
         const val COUNT_SQL = """
             SELECT count(*)
             FROM pages
             WHERE search_vector @@ plainto_tsquery('english', ?)
         """
 
+
         // Two steps on purpose:
         //  1. `hits` finds and ranks matching rows and applies LIMIT/OFFSET (cheap, uses the index).
         //  2. ts_headline (which re-parses the whole page text and is expensive) then runs only for
         //     the handful of rows actually returned, not for every match.
         // `p.id` is a tie-breaker so pages with equal rank keep a stable order across pages of results.
+
+
+
         const val SEARCH_SQL = """
             WITH q AS (SELECT plainto_tsquery('english', ?) AS query),
             hits AS (

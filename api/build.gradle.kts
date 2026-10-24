@@ -30,3 +30,11 @@ dependencies {
 application {
     mainClass.set("org.example.api.ApplicationKt")
 }
+
+// Local-dev default so `./gradlew :api:run` and IntelliJ's ▶ next to main() both work without
+// setting env vars by hand. A real DB_PASSWORD in the environment always wins.
+tasks.withType<JavaExec>().configureEach {
+    if (System.getenv("DB_PASSWORD") == null) {
+        environment("DB_PASSWORD", "postgres")
+    }
+}

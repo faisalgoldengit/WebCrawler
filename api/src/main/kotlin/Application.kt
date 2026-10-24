@@ -20,6 +20,7 @@ import org.example.data.db.DatabaseFactory
  * then handed to [apiModule] as plain constructor-style arguments ("dependency injection by hand").
  */
 fun main() {
+    java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kolkata"))
     val config = ApiConfig.fromEnv()
 
     // One HikariCP pool for the whole API process; every request borrows from it.

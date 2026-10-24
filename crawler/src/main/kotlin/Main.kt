@@ -42,7 +42,7 @@ private val log = org.slf4j.LoggerFactory.getLogger("Crawler")   // you already 
 
 
 fun main() =runBlocking{
-
+    java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kolkata"))
     val config = Config.fromEnv()
     DatabaseFactory.init(config.dbUrl,config.dbUser,config.dbPassword)
     val client = HttpClient(CIO)
