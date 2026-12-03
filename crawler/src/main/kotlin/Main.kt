@@ -70,6 +70,22 @@ fun main() = runBlocking {
         runBlocking {
             val finished = withTimeoutOrNull(10_000) { crawlJob.join() }
             if (finished == null) crawlJob.cancelAndJoin()
+            heartbeatJob.cancelAndJoin()
+            reaperJob.cancelAndJoin()
+
+            // Every worker has stopped, so nothing can take or ack a URL any more. Give back what cancelled
+            // workers still held now instead of waiting for another instance's reaper, without counting an
+            // attempt (shutdown is not the URL's fault). Heartbeat goes last so no reaper races the drain.
+            // If this hook is killed midway, the heartbeat expires and the reapers recover the rest.
+            try {
+                val returned = (0 until config.workers).sumOf { n ->
+                    redisClient.drainProcessing(RedisKeys.QUEUE, RedisKeys.processing(workerId(config.instanceId, n)))
+                }
+                if (returned > 0) log.info("Returned $returned in-flight URLs to the queue")
+                redisClient.clearHeartbeat(config.instanceId)
+            } catch (e: Exception) {
+                log.warn("Could not return in-flight URLs; the reaper will recover them", e)
+            }
         }
 
         metricsServer.stop(0)
@@ -108,7 +124,7 @@ suspend fun LocalCrawler(
     val handler = CoroutineExceptionHandler { _, e -> log.error("worker died", e) }
 
     repeat(config.workers) { n ->
-        val workerId = "${config.instanceId}:$n"
+        val workerId = workerId(config.instanceId, n)
         val processingKey = RedisKeys.processing(workerId)
 
         this.launch(Dispatchers.IO + handler) {
@@ -118,6 +134,9 @@ suspend fun LocalCrawler(
         }
     }
 }
+
+// The processing list of worker n is RedisKeys.processing(workerId(instanceId, n)).
+fun workerId(instanceId: String, n: Int) = "$instanceId:$n"
 
 // DONE: the URL is finished for good (saved, skipped, disallowed, non-HTML or fetch failed).
 // REQUEUED: it was put back in the queue (domain rate-limited) and its crash counter must be kept.
