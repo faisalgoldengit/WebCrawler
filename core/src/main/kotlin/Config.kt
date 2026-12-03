@@ -11,6 +11,11 @@ data class Config(
     val maxPages: Int,
     val workers: Int,
     val userAgent: String,
+    val instanceId: String,          // "<hostname>-<pid>" unless INSTANCE_ID is set; owns the processing lists
+    val heartbeatTtlMs: Long,        // instance is considered dead this long after its last heartbeat
+    val heartbeatIntervalMs: Long,   // must be well below heartbeatTtlMs
+    val reaperIntervalMs: Long,
+    val maxAttempts: Int,            // recoveries before a URL is dead-lettered
 ) {
     companion object {
         private fun env(name: String, default: String? = null): String =
@@ -28,6 +33,16 @@ data class Config(
             maxPages   = env("MAX_PAGES", "5000").toInt(),
             workers    = env("WORKERS", "100").toInt(),
             userAgent  = env("USER_AGENT", "FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler)"),
+            instanceId = System.getenv("INSTANCE_ID") ?: defaultInstanceId(),
+            heartbeatTtlMs      = env("HEARTBEAT_TTL_MS", "30000").toLong(),
+            heartbeatIntervalMs = env("HEARTBEAT_INTERVAL_MS", "10000").toLong(),
+            reaperIntervalMs    = env("REAPER_INTERVAL_MS", "30000").toLong(),
+            maxAttempts         = env("MAX_ATTEMPTS", "3").toInt(),
         )
+
+        private fun defaultInstanceId(): String {
+            val host = try { java.net.InetAddress.getLocalHost().hostName } catch (e: Exception) { "unknown" }
+            return "$host-${ProcessHandle.current().pid()}"
+        }
     }
 }
