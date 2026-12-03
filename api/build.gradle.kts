@@ -17,7 +17,9 @@ dependencies {
     implementation(libs.ktor.server.status.pages)          // maps exceptions -> JSON error responses
     implementation(libs.ktor.server.request.validation)    // validates request bodies after receive()
     implementation(libs.ktor.server.call.logging)          // logs one line per request
-    runtimeOnly(libs.slf4j.simple)                         // where those log lines go (stderr)
+    runtimeOnly(libs.slf4j.simple)
+
+    implementation("io.ktor:ktor-server-metrics-micrometer:3.6.0")// where those log lines go (stderr)
 
     testImplementation(kotlin("test"))
     testImplementation(libs.kotlinx.coroutines.test)             // runTest {} for suspend functions

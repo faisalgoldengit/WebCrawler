@@ -5,6 +5,7 @@ import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.application.log
+import io.ktor.server.metrics.micrometer.MicrometerMetrics
 import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.UnsupportedMediaTypeException
 import io.ktor.server.plugins.calllogging.CallLogging
@@ -16,9 +17,12 @@ import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.response.respond
+import io.micrometer.core.instrument.distribution.DistributionStatisticConfig
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import kotlinx.serialization.json.Json
 import org.example.api.seeds.normalizeSeedUrl
 import org.slf4j.event.Level
+import java.time.Duration
 
 // Ktor features are "plugins" installed on the Application. Each function below installs one,
 // and apiModule() (Application.kt) calls them in order. Plugins run around every request, so
@@ -112,5 +116,16 @@ fun Application.configureStatusPages() {
         status(HttpStatusCode.MethodNotAllowed) { call, status ->
             call.respond(status, ErrorResponse("method_not_allowed", "${call.request.httpMethod.value} is not allowed on ${call.request.path()}"))
         }
+    }
+}
+
+fun Application.configureMonitoring(meterRegistry: PrometheusMeterRegistry) {
+    install(MicrometerMetrics) {
+        registry = meterRegistry
+        distributionStatisticConfig = DistributionStatisticConfig.Builder()
+            .percentilesHistogram(true)
+            .minimumExpectedValue(Duration.ofMillis(1).toNanos().toDouble())
+            .maximumExpectedValue(Duration.ofSeconds(10).toNanos().toDouble())
+            .build()
     }
 }

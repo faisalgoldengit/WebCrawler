@@ -39,7 +39,7 @@ class ApiTest {
         seeds: FakeSeedQueue = FakeSeedQueue(),
         block: suspend (HttpClient) -> Unit,
     ) = testApplication {
-        application { apiModule(search, stats, seeds) }
+        application { apiModule(search, stats, seeds,) }
         val client = createClient {
             install(ContentNegotiation) { json() }   // client-side JSON so we can use body<T>()
         }

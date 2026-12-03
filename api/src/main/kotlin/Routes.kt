@@ -1,14 +1,18 @@
 package org.example.api
 
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Parameters
 import io.ktor.server.application.Application
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import org.example.api.search.SearchRepository
 import org.example.api.seeds.SeedQueue
 import org.example.api.seeds.normalizeSeedUrl
@@ -26,12 +30,17 @@ fun Application.configureRouting(
     searchRepository: SearchRepository,
     statsRepository: StatsRepository,
     seedQueue: SeedQueue,
+    meterRegistry: PrometheusMeterRegistry,
 ) {
     routing {
         // Liveness check for load balancers / Docker. Deliberately touches no database, so it
         // answers "is the process up?" and stays fast even if Postgres is slow.
         get("/health") {
             call.respond(HealthResponse(status = "UP"))
+        }
+
+        get("/metrics") {
+            call.respondText(meterRegistry.scrape(), ContentType.parse("text/plain; version=0.0.4; charset=utf-8"))
         }
 
         route("/api/v1") {

@@ -102,6 +102,10 @@ class RedisClient(host: String = "localhost", port: Int = 6379){
             jedis.del(key)
         }
     }
+    fun queueLength(queueKey: String):Long =
+        pool.resource.use{jedis->
+            jedis.llen(queueKey)
+        }
 
     fun close() = pool.close()
 

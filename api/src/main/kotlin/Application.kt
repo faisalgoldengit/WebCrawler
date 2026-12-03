@@ -4,6 +4,10 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import io.micrometer.prometheusmetrics.PrometheusConfig
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
+import org.example.api.metrics.SearchMetrics
+import org.example.api.metrics.TimedSearchRepository
 import org.example.api.search.PostgresSearchRepository
 import org.example.api.search.SearchRepository
 import org.example.api.seeds.RedisSeedQueue
@@ -12,6 +16,7 @@ import org.example.api.stats.CrawlerStatsRepository
 import org.example.api.stats.StatsRepository
 import org.example.data.RedisClient
 import org.example.data.db.DatabaseFactory
+import org.example.metrics.createMeterRegistry
 
 /**
  * Entry point of the API process (separate from the crawler process).
@@ -30,16 +35,21 @@ fun main() {
     val dataSource = DatabaseFactory.dataSource
     val redis = RedisClient(config.shared.redisHost, config.shared.redisPort)
 
+    val meterRegistry = createMeterRegistry("webcrawler-api", bindJvmMetrics = false)
+    val searchMetrics = SearchMetrics(meterRegistry)
+
     embeddedServer(Netty, port = config.port, host = config.host) {
         apiModule(
-            searchRepository = PostgresSearchRepository(dataSource),
+            searchRepository = TimedSearchRepository(PostgresSearchRepository(dataSource), searchMetrics),
             statsRepository = CrawlerStatsRepository(dataSource, redis),
             seedQueue = RedisSeedQueue(redis),
+            meterRegistry=meterRegistry
         )
         // Ktor stops the server on Ctrl+C / SIGTERM; when it has, release the pools.
         monitor.subscribe(ApplicationStopped) {
             redis.close()
             DatabaseFactory.close()
+            meterRegistry.close()
         }
     }.start(wait = true)   // blocks the main thread until the server stops
 }
@@ -55,10 +65,13 @@ fun Application.apiModule(
     searchRepository: SearchRepository,
     statsRepository: StatsRepository,
     seedQueue: SeedQueue,
+    meterRegistry: PrometheusMeterRegistry= PrometheusMeterRegistry(PrometheusConfig.DEFAULT),
 ) {
+    configureMonitoring(meterRegistry)
     configureSerialization()
     configureLogging()
     configureValidation()
     configureStatusPages()
-    configureRouting(searchRepository, statsRepository, seedQueue)
+    configureRouting(searchRepository, statsRepository, seedQueue,meterRegistry)
+
 }

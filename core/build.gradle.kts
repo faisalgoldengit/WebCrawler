@@ -18,7 +18,12 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     // HikariDataSource is a public type of DatabaseFactory (used by the API's search repository).
     api(libs.hikaricp)
-
+    // BOM = one version number for every Micrometer artifact
+    api(platform("io.micrometer:micrometer-bom:1.17.1"))
+    // The API: Counter, Timer, Gauge, MeterRegistry, binders
+    api("io.micrometer:micrometer-core")
+    // PrometheusMeterRegistry and the /metrics text format
+    api("io.micrometer:micrometer-registry-prometheus")
     implementation(libs.jedis)
     implementation(libs.postgresql)        // JDBC driver
     implementation(libs.flyway.core)
