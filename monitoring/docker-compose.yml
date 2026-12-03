@@ -1,0 +1,32 @@
+# Monitoring stack for WebCrawler: Prometheus (collects metrics) + Grafana (dashboards).
+# Run from this folder:  docker compose up -d
+# Then start the api (port 8080) and crawler (metrics on port 8081) on your PC.
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.13.1
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro   # scrape config
+      - prom_data:/prometheus                                          # stored metrics
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # lets Prometheus reach apps running on your PC
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin      # only used on first start
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro   # auto-adds the Prometheus data source
+      - grafana_data:/var/lib/grafana                         # dashboards, users
+    depends_on:
+      - prometheus
+
+volumes:
+  prom_data:
+  grafana_data:
