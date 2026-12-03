@@ -25,7 +25,7 @@ class ParserTest {
         val html = """<html><head><title>Hi</title></head>
                       <body>Hello <a href="/next">n</a> <a href="https://x.com/y">y</a></body></html>""".trimIndent()
 
-        val page = Parser("https://site.com/start", fakeClient(html))!!
+        val page = Parser("https://site.com/start", fakeClient(html), testMetrics())!!
 
         assertNotNull(page)
 
@@ -38,11 +38,11 @@ class ParserTest {
 
     @Test
     fun `non-html responses are skipped`() = runTest {
-        assertNull(Parser("https://site.com/a.pdf", fakeClient("%PDF", ContentType.Application.Pdf)))
+        assertNull(Parser("https://site.com/a.pdf", fakeClient("%PDF", ContentType.Application.Pdf), testMetrics()))
     }
 
     @Test
     fun `404 returns null`() = runTest {
-        assertNull(Parser("https://site.com/missing", fakeClient("", status = HttpStatusCode.NotFound)))
+        assertNull(Parser("https://site.com/missing", fakeClient("", status = HttpStatusCode.NotFound), testMetrics()))
     }
 }

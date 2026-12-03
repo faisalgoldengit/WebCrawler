@@ -18,6 +18,8 @@ dependencies {
     testImplementation(kotlin("test"))
     testImplementation(libs.kotlinx.coroutines.test)   // runTest {} for suspend functions
     testImplementation(libs.ktor.client.mock)          // fake HTTP server
+    testImplementation(libs.testcontainers.junit)      // real Redis in Docker (GenericContainer)
+    testImplementation(libs.jedis)                     // raw Redis access for assertions
 }
 
 application {
