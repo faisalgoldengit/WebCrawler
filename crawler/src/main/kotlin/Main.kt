@@ -89,12 +89,6 @@ suspend fun LocalCrawler(
     val queueKey = RedisKeys.QUEUE
     val start = "https://quotes.toscrape.com/"
     val startDomain = java.net.URI(start).host
-    val TotalWorkers = 10
-
-
-//    redisClient.delete(queueKey)
-//    redisClient.delete(RedisKeys.VISITED)
-//    PageRepository.clearAll() // THIS IS DONE ONLY FOR DEVELOPMENT SHOULD BE REMOVED LATER
 
 
     if (redisClient.markVisitedIfNew(start)) {
@@ -110,7 +104,7 @@ suspend fun LocalCrawler(
             while (running.get()) {
 
                 try {
-                    if (redisClient.VisitedSize() > 1000) break
+                    if (redisClient.VisitedSize() > config.maxPages) break
                     val url = redisClient.popUrlBlocking(queueKey, timeout = 10)
                     if (url == null) {
                         if (++idle > 5) break else continue
@@ -142,7 +136,9 @@ suspend fun processUrl(
     if (domain != startDomain) {
         return
     }
-    val crawlDelay = robotService.getCrawlDelayMs(domain) ?: 0L
+    val crawlDelay = robotService.getCrawlDelayMs(domain) ?: 0L //Get crawl delay time
+
+
     if (!redisClient.isDomainAvailable(domain, crawlDelay)) {
         redisClient.pushUrl(queueKey, url)
         return

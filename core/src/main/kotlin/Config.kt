@@ -25,8 +25,8 @@ data class Config(
             redisHost  = env("REDIS_HOST", "localhost"),
             redisPort  = env("REDIS_PORT", "6379").toInt(),
             seedUrl    = env("SEED_URL", "https://quotes.toscrape.com/"),
-            maxPages   = env("MAX_PAGES", "1000").toInt(),
-            workers    = env("WORKERS", "10").toInt(),
+            maxPages   = env("MAX_PAGES", "5000").toInt(),
+            workers    = env("WORKERS", "100").toInt(),
             userAgent  = env("USER_AGENT", "FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler)"),
         )
     }
