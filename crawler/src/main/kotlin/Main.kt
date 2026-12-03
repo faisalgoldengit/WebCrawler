@@ -53,6 +53,14 @@ fun main() = runBlocking {
     val metricsServer = startMetricsServer(meterRegistry, port)
 
 
+    // First heartbeat before any worker takes a URL, so no reaper can mistake this instance for a dead one.
+    redisClient.heartbeat(config.instanceId, config.heartbeatTtlMs)
+    val heartbeatJob = launch(Dispatchers.IO) {
+        runHeartbeat(redisClient, config.instanceId, config.heartbeatTtlMs, config.heartbeatIntervalMs)
+    }
+    val reaperJob = launch(Dispatchers.IO) { runReaper(redisClient, config.reaperIntervalMs, config.maxAttempts) }
+    log.info("Crawler instance ${config.instanceId} started")
+
     val running = java.util.concurrent.atomic.AtomicBoolean(true)
     val crawlJob = launch { LocalCrawler(config, client, redisClient, robotService, running, metrics) }
 
@@ -73,8 +81,9 @@ fun main() = runBlocking {
     })
 
     crawlJob.join()
-
-
+    // Crawl finished on its own: stop the background loops so runBlocking can return.
+    heartbeatJob.cancelAndJoin()
+    reaperJob.cancelAndJoin()
 }
 
 data class Parsed_pages(val title: String, val urlFinal: String, val content: String, val links: List<String>)
