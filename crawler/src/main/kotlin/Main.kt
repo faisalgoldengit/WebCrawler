@@ -44,10 +44,12 @@ fun main() = runBlocking {
     val redisClient = RedisClient(config.redisHost, config.redisPort, maxTotal = config.workers + 8)
     val robotService = RobotsTxtService(redisClient, client)
     val meterRegistry = createMeterRegistry("webcrawler-crawler")
-    val metrics = CrawlerMetrics(meterRegistry) {
-        redisClient.queueLength(RedisKeys.QUEUE)
-
-    }
+    val processingKeys = (0 until config.workers).map { RedisKeys.processing(workerId(config.instanceId, it)) }
+    val metrics = CrawlerMetrics(
+        meterRegistry,
+        queueSize = { redisClient.queueLength(RedisKeys.QUEUE) },
+        inflight = { redisClient.processingLength(processingKeys) },
+    )
 
     val port = System.getenv("METRICS_PORT")?.toInt() ?: 8081
     val metricsServer = startMetricsServer(meterRegistry, port)
@@ -58,7 +60,9 @@ fun main() = runBlocking {
     val heartbeatJob = launch(Dispatchers.IO) {
         runHeartbeat(redisClient, config.instanceId, config.heartbeatTtlMs, config.heartbeatIntervalMs)
     }
-    val reaperJob = launch(Dispatchers.IO) { runReaper(redisClient, config.reaperIntervalMs, config.maxAttempts) }
+    val reaperJob = launch(Dispatchers.IO) {
+        runReaper(redisClient, config.reaperIntervalMs, config.maxAttempts, metrics)
+    }
     log.info("Crawler instance ${config.instanceId} started")
 
     val running = java.util.concurrent.atomic.AtomicBoolean(true)
@@ -78,9 +82,7 @@ fun main() = runBlocking {
             // attempt (shutdown is not the URL's fault). Heartbeat goes last so no reaper races the drain.
             // If this hook is killed midway, the heartbeat expires and the reapers recover the rest.
             try {
-                val returned = (0 until config.workers).sumOf { n ->
-                    redisClient.drainProcessing(RedisKeys.QUEUE, RedisKeys.processing(workerId(config.instanceId, n)))
-                }
+                val returned = processingKeys.sumOf { redisClient.drainProcessing(RedisKeys.QUEUE, it) }
                 if (returned > 0) log.info("Returned $returned in-flight URLs to the queue")
                 redisClient.clearHeartbeat(config.instanceId)
             } catch (e: Exception) {
@@ -188,7 +190,7 @@ suspend fun runWorker(
         } catch (e: Exception) {
             log.warn("worker $workerId failed on a URL", e)
             // This instance is alive, so the reaper would never reclaim the URL: give it back now.
-            if (url != null) recoverFailedUrl(redisClient, queueKey, processingKey, url, maxAttempts)
+            if (url != null) recoverFailedUrl(redisClient, queueKey, processingKey, url, maxAttempts, metrics)
             delay(1000L.milliseconds)
         }
     }
@@ -200,9 +202,11 @@ private suspend fun recoverFailedUrl(
     processingKey: String,
     url: String,
     maxAttempts: Int,
+    metrics: CrawlerMetrics,
 ) {
     try {
         if (redisClient.retryFailed(queueKey, processingKey, url, maxAttempts) == RequeueResult.DEAD_LETTERED) {
+            metrics.recordDeadLettered()
             log.warn("$url failed more than $maxAttempts times, moved to ${RedisKeys.DEAD}")
         }
     } catch (e: CancellationException) {

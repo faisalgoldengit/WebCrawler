@@ -3,6 +3,7 @@ package org.example
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import org.example.crawler.metrics.CrawlerMetrics
 import org.example.data.RedisClient
 import org.example.data.RedisKeys
 import org.example.data.RequeueResult
@@ -53,10 +54,12 @@ suspend fun reapOnce(redisClient: RedisClient, maxAttempts: Int): ReapResult {
     return ReapResult(requeued, deadLettered)
 }
 
-suspend fun runReaper(redisClient: RedisClient, intervalMs: Long, maxAttempts: Int) {
+suspend fun runReaper(redisClient: RedisClient, intervalMs: Long, maxAttempts: Int, metrics: CrawlerMetrics) {
     while (currentCoroutineContext().isActive) {
         try {
             val result = reapOnce(redisClient, maxAttempts)
+            metrics.recordReaperRequeued(result.requeued)
+            metrics.recordDeadLettered(result.deadLettered)
             if (result.requeued + result.deadLettered > 0) log.info("reaper recovered $result")
         } catch (e: CancellationException) {
             throw e

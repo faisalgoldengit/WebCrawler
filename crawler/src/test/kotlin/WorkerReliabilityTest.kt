@@ -4,6 +4,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -55,7 +56,8 @@ class WorkerReliabilityTest {
     private val queue = RedisKeys.QUEUE
     private val processing = RedisKeys.processing(workerId)
     private val running = AtomicBoolean(true)
-    private val metrics = testMetrics()
+    private val registry = SimpleMeterRegistry()
+    private val metrics = testMetrics(registry)
 
     @BeforeTest
     fun flush() {
@@ -155,6 +157,19 @@ class WorkerReliabilityTest {
         assertEquals(listOf("u"), raw.lrange(queue, 0, -1))
         assertEquals(0, raw.llen(processing))
         assertEquals("1", raw.hget(RedisKeys.ATTEMPTS, "u"))
+    }
+
+    @Test
+    fun `url failing past maxAttempts is dead-lettered and counted`() = runBlocking {
+        raw.hset(RedisKeys.ATTEMPTS, "u", "3")
+        redis.pushUrl(queue, "u")
+
+        val worker = startWorker { running.set(false); error("boom") }
+        worker.join()
+
+        assertEquals(listOf("u"), raw.lrange(RedisKeys.DEAD, 0, -1))
+        assertEquals(0, raw.llen(queue))
+        assertEquals(1.0, registry.counter("crawler.dead_lettered").count())
     }
 
     @Test
