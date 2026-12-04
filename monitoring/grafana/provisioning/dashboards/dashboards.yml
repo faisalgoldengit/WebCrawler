@@ -1,0 +1,12 @@
+# Read by Grafana at startup: loads every dashboard JSON in this folder into the "WebCrawler" folder.
+# Edit the JSON files here (not in the UI) to change a dashboard; Grafana re-reads them every 30 s.
+apiVersion: 1
+providers:
+  - name: webcrawler
+    folder: WebCrawler
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/provisioning/dashboards
