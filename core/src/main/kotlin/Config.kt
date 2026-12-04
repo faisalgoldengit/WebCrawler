@@ -26,7 +26,13 @@ data class Config(
     val claimMaxWaitMs: Long,           // longest sleep between two claims
     val idleExitMs: Long,               // a worker stops after this long with nothing at all to crawl
 ) {
+    // Product token of the User-Agent ("FaisalCrawler"); the name site owners put in robots.txt.
+    val botName: String get() = userAgent.substringBefore('/').trim()
+
     companion object {
+        // "Name/version (+http...)": a product token robots.txt can name, and a URL explaining the bot.
+        private val USER_AGENT_SHAPE = Regex("""[A-Za-z0-9._-]+/[A-Za-z0-9._-]+ \(\+https?://\S+\)""")
+
         private fun env(name: String, default: String? = null): String =
             System.getenv(name) ?: default
             ?: error("Missing required environment variable: $name")
@@ -49,7 +55,7 @@ data class Config(
                 seedUrls   = seeds,
                 maxPages   = env("MAX_PAGES", "5000").toInt(),
                 workers    = env("WORKERS", "100").toInt(),
-                userAgent  = env("USER_AGENT", "FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler)"),
+                userAgent  = env("USER_AGENT", "FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler#about-the-crawler)"),
                 instanceId = System.getenv("INSTANCE_ID") ?: defaultInstanceId(),
                 heartbeatTtlMs      = env("HEARTBEAT_TTL_MS", "30000").toLong(),
                 heartbeatIntervalMs = env("HEARTBEAT_INTERVAL_MS", "10000").toLong(),
@@ -74,6 +80,9 @@ data class Config(
     }
 
     private fun validate() {
+        require(USER_AGENT_SHAPE.matches(userAgent)) {
+            "USER_AGENT must look like \"Name/version (+http...)\" (was \"$userAgent\")"
+        }
         require(seedUrls.isNotEmpty()) { "SEED_URLS must contain at least one URL" }
         require(workers > 0) { "WORKERS must be > 0 (was $workers)" }
         require(maxPages > 0) { "MAX_PAGES must be > 0 (was $maxPages)" }
