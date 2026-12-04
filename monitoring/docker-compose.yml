@@ -13,6 +13,7 @@ services:
       - "9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro   # scrape config
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro           # alert rules
       - prom_data:/prometheus                                          # stored metrics
     extra_hosts:
       - "host.docker.internal:host-gateway"   # lets Prometheus reach apps running on your PC

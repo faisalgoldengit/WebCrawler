@@ -1,0 +1,57 @@
+# Alert rules, evaluated by Prometheus (no Alertmanager: firing alerts show at http://localhost:9090/alerts).
+groups:
+  - name: webcrawler
+    rules:
+      - alert: UrlsDeadLettered
+        expr: sum(increase(crawler_dead_lettered_total[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: URLs are being moved to crawler:dead
+          description: "{{ $value }} URLs dead-lettered in the last 10 minutes. Inspect with LRANGE crawler:dead 0 20."
+
+      # Nothing claimed for 5 minutes although URLs are waiting, and not because the page cap was reached.
+      - alert: CrawlerStalled
+        expr: |
+          sum(rate(crawler_claim_result_total{result="url"}[5m])) == 0
+          and on() max(crawler_frontier_size) > 0
+          and on() sum(rate(crawler_claim_result_total{result="cap"}[5m])) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Crawler claims no URLs while the frontier has work
+          description: "Frontier size is {{ $value }} but no worker got a URL for 5 minutes. Check that instances are running and Redis is reachable."
+
+      - alert: IndexErrors
+        expr: sum(increase(crawler_index_errors_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Pages could not be stored in Postgres
+          description: "{{ $value }} save failures in the last 5 minutes. See the crawler log for 'Could not save'."
+
+      - alert: HeartbeatFailures
+        expr: sum by (instance) (increase(crawler_heartbeat_failures_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Crawler {{ $labels.instance }} cannot write its heartbeat"
+          description: Its URLs may be reaped by other instances and crawled twice.
+
+      - alert: DbPoolSaturated
+        expr: max by (application, pool) (hikaricp_connections_pending) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pool }} has requests waiting for a connection"
+          description: "{{ $value }} threads waiting for a Postgres connection for over a minute. Raise the pool size or find the slow query."
+
+      - alert: ReleaseFenced
+        expr: sum(increase(crawler_release_fenced_total[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Host holds expired before release
+          description: "{{ $value }} slots outlived DOMAIN_HOLD_MS in the last 10 minutes, so politeness for those hosts was not guaranteed. Raise DOMAIN_HOLD_MS or lower REQUEST_TIMEOUT_MS."
