@@ -1,6 +1,9 @@
-# Monitoring stack for WebCrawler: Prometheus (collects metrics) + Grafana (dashboards).
-# Run from this folder:  docker compose up -d
-# Then start the api (port 8080) and crawler (metrics on port 8081) on your PC.
+# Monitoring stack for WebCrawler: Prometheus (collects metrics), Grafana (dashboards) and exporters for
+# Redis and Postgres. Run from this folder:  docker compose up -d
+# Then start the API (port 8080) and up to three crawlers on your PC, each with its own METRICS_PORT:
+#   METRICS_PORT=8081 ./gradlew :crawler:run     (second: 8082, third: 8083)
+# Redis and Postgres are expected on your PC too (localhost:6379 / localhost:5432); override with the
+# variables below if they live elsewhere.
 
 services:
   prometheus:
@@ -15,17 +18,41 @@ services:
       - "host.docker.internal:host-gateway"   # lets Prometheus reach apps running on your PC
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.3.1
     container_name: grafana
     ports:
       - "3000:3000"
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=admin      # only used on first start
     volumes:
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro   # auto-adds the Prometheus data source
-      - grafana_data:/var/lib/grafana                         # dashboards, users
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro   # data source and dashboards
+      - grafana_data:/var/lib/grafana                         # users, preferences
     depends_on:
       - prometheus
+
+  # Redis memory, ops/s, connections: http://localhost:9121/metrics
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.97.0
+    container_name: redis-exporter
+    ports:
+      - "9121:9121"
+    environment:
+      - REDIS_ADDR=${REDIS_ADDR:-redis://host.docker.internal:6379}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # Postgres connections, database size: http://localhost:9187/metrics
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    container_name: postgres-exporter
+    ports:
+      - "9187:9187"
+    environment:
+      - DATA_SOURCE_URI=${PG_URI:-host.docker.internal:5432/crawler?sslmode=disable}
+      - DATA_SOURCE_USER=${DB_USER:-postgres}
+      - DATA_SOURCE_PASS=${DB_PASSWORD:-postgres}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
 volumes:
   prom_data:
