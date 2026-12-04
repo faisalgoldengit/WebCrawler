@@ -63,6 +63,7 @@ class SlotReleaseTest {
     }
 
     private fun releases() = registry.timer("crawler.domain.slot.duration").count()
+    private fun urlResults(result: String) = registry.timer("crawler.url.duration", "result", result).count()
     private fun redisNowMs() =
         raw.eval("local t = redis.call('TIME') return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)") as Long
     private fun cooldownLeftMs(host: String) = raw.zscore(RedisKeys.DOMAINS_READY, host)!!.toLong() - redisNowMs()
@@ -80,6 +81,9 @@ class SlotReleaseTest {
         assertEquals(1, fetches.get())
         assertReleasedOnce("a.test")
         assertTrue(cooldownLeftMs("a.test") in 100..200, "cooldown ${cooldownLeftMs("a.test")}")
+        assertEquals(1L, urlResults("saved"))
+        assertEquals(1.0, registry.counter("crawler.robots.decision", "result", "allowed").count())
+        assertEquals(1.0, registry.counter("crawler.robots.lookup", "source", "fetched").count())
     }
 
     @Test
@@ -90,22 +94,25 @@ class SlotReleaseTest {
         assertFailsWith<IOException> { processUrl(claim, workerId, ctx) }
         assertReleasedOnce("a.test")
         assertTrue(cooldownLeftMs("a.test") in 100..200)
+        assertEquals(1L, urlResults("error"))
     }
 
     @Test
     fun `disallowed url releases once without fetching the page`() = runBlocking {
         val claim = claim("https://a.test/private/1")
-        val robots = testRobots(redis, "User-agent: *\nDisallow: /private")
+        val robots = testRobots(redis, "User-agent: *\nDisallow: /private", metrics = metrics)
         processUrl(claim, workerId, testContext(redis, { fetches.incrementAndGet(); null }, metrics, robots))
 
         assertEquals(0, fetches.get())
         assertReleasedOnce("a.test")
         assertTrue(cooldownLeftMs("a.test") in 100..200)        // robots.txt itself was a request to the host
+        assertEquals(1L, urlResults("disallowed"))
+        assertEquals(1.0, registry.counter("crawler.robots.decision", "result", "disallowed").count())
     }
 
     @Test
     fun `no request to the host in the slot means no cooldown`() = runBlocking {
-        val robots = testRobots(redis, "User-agent: *\nDisallow: /private")
+        val robots = testRobots(redis, "User-agent: *\nDisallow: /private", metrics = metrics)
         robots.policyFor("https://a.test/", "a.test") { }        // robots.txt now cached
         val claim = claim("https://a.test/private/1")
 
@@ -113,6 +120,7 @@ class SlotReleaseTest {
 
         assertReleasedOnce("a.test")
         assertTrue(cooldownLeftMs("a.test") <= 0)
+        assertEquals(1.0, registry.counter("crawler.robots.lookup", "source", "lru").count())
     }
 
     @Test
@@ -126,6 +134,7 @@ class SlotReleaseTest {
         job.cancelAndJoin()
 
         assertReleasedOnce("a.test")
+        assertEquals(0L, registry.find("crawler.url.duration").timers().sumOf { it.count() })   // not an outcome
     }
 
     @Test
@@ -135,5 +144,6 @@ class SlotReleaseTest {
         processUrl(claim, workerId, testContext(redis, { FetchedPage(it, SIMPLE_HTML) }, metrics, robots, maxCrawlDelayMs = 5_000))
 
         assertTrue(cooldownLeftMs("a.test") in 4_800..5_000)
+        assertEquals(1.0, registry.counter("crawler.cooldown.capped").count())
     }
 }

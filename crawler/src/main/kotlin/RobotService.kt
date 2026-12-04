@@ -7,12 +7,15 @@ import org.example.data.RedisClient
 import org.example.data.RobotPolicy
 import org.example.data.RobotTXTparser
 import org.example.data.robotsTxtUrl
+import org.example.crawler.metrics.CrawlerMetrics
+import org.example.crawler.metrics.RobotsSource
 import kotlin.coroutines.cancellation.CancellationException
 
 class RobotsTxtService(
     private val redis: RedisClient,
     private val httpClient: HttpClient,
     private val botName: String,        // product token matched against robots.txt groups
+    private val metrics: CrawlerMetrics? = null,  // counts lookups by source (lru, redis, fetched)
     private val maxCachedHosts: Int = 1_000,
 ) {
     private val parser = RobotTXTparser()
@@ -30,9 +33,14 @@ class RobotsTxtService(
     // knows whether its slot touched the host. null = robots.txt could not be fetched (5xx / network error).
     suspend fun policyFor(url: String, host: String, onRequest: () -> Unit): RobotPolicy? {
         val now = System.currentTimeMillis()
-        synchronized(cache) { cache[host] }?.takeIf { it.expiresAtMs > now }?.let { return it.policy }
+        synchronized(cache) { cache[host] }?.takeIf { it.expiresAtMs > now }?.let {
+            metrics?.recordRobotsLookup(RobotsSource.LRU)
+            return it.policy
+        }
 
-        val entry = redis.getCachedRobots(host)?.let { Entry(it.policy, now + it.ttlMs) }
+        val cached = redis.getCachedRobots(host)
+        metrics?.recordRobotsLookup(if (cached != null) RobotsSource.REDIS else RobotsSource.FETCHED)
+        val entry = cached?.let { Entry(it.policy, now + it.ttlMs) }
             ?: fetchAndCache(url, host, onRequest, now)
         synchronized(cache) { cache[host] = entry }
         return entry.policy

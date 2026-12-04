@@ -12,6 +12,9 @@ import io.ktor.network.sockets.SocketTimeoutException
 import kotlinx.coroutines.*
 import org.example.crawler.metrics.CrawlerMetrics
 import org.example.crawler.metrics.FetchOutcome
+import org.example.crawler.metrics.RobotsDecision
+import org.example.crawler.metrics.UrlResult
+import io.micrometer.core.instrument.MeterRegistry
 import org.example.data.Claim
 import org.example.data.MigrationResult
 import org.example.data.RedisClient
@@ -54,15 +57,9 @@ fun main() = runBlocking {
     val client = crawlerHttpClient(CIO.create(), config.userAgent, config.requestTimeoutMs)
     // Leave connection headroom above the worker count for acks, the heartbeat and the reaper.
     val redisClient = RedisClient(config.redisHost, config.redisPort, maxTotal = config.workers + 8, registry = meterRegistry)
-    val robotService = RobotsTxtService(redisClient, client, config.botName)
     val processingKeys = (0 until config.workers).map { RedisKeys.processing(workerId(config.instanceId, it)) }
-    val metrics = CrawlerMetrics(
-        meterRegistry,
-        frontierSize = { redisClient.frontierSize() },
-        domainsTracked = { redisClient.domainsTracked() },
-        domainsHeld = { redisClient.domainsHeld() },
-        inflight = { redisClient.processingLength(processingKeys) },
-    )
+    val metrics = crawlerMetrics(meterRegistry, redisClient, config.workers, processingKeys)
+    val robotService = RobotsTxtService(redisClient, client, config.botName, metrics)
 
     val port = System.getenv("METRICS_PORT")?.toInt() ?: 8081
     val metricsServer = startMetricsServer(meterRegistry, port)
@@ -73,6 +70,7 @@ fun main() = runBlocking {
 
     // URLs left in the pre-frontier shared queue go to their host frontiers (their hosts join the scope).
     val migrated = redisClient.migrateLegacyQueue()
+    metrics.recordLegacyMigrated(migrated)
     if (migrated != MigrationResult(0, 0)) {
         log.info("Moved ${migrated.moved} URLs from ${RedisKeys.LEGACY_QUEUE} into host frontiers (${migrated.dead} malformed, dead-lettered)")
         metrics.recordDeadLettered(migrated.dead)
@@ -81,12 +79,12 @@ fun main() = runBlocking {
     log.info("Seeds ${config.seedUrls.map { it.url }}: ${seeded.new} new, ${seeded.duplicate} already seen")
 
     val heartbeatJob = launch(Dispatchers.IO) {
-        runHeartbeat(redisClient, config.instanceId, config.heartbeatTtlMs, config.heartbeatIntervalMs)
+        runHeartbeat(redisClient, config.instanceId, config.heartbeatTtlMs, config.heartbeatIntervalMs, metrics)
     }
     val reaperJob = launch(Dispatchers.IO) {
         runReaper(redisClient, config.reaperIntervalMs, config.maxAttempts, metrics)
     }
-    log.info("Crawler instance ${config.instanceId} started")
+    log.info("Crawler instance ${config.instanceId} started (version ${crawlerVersion()})")
 
     val ctx = CrawlContext(
         redisClient, robotService, HttpPageFetcher(client, metrics),
@@ -113,6 +111,7 @@ fun main() = runBlocking {
             // expires and the reapers recover the rest.
             try {
                 val returned = processingKeys.sumOf { redisClient.drainProcessing(it) }
+                metrics.recordDrainReturned(returned)   // rarely scraped: the process exits right after
                 if (returned > 0) log.info("Returned $returned in-flight URLs to their frontiers")
                 redisClient.clearHeartbeat(config.instanceId)
             } catch (e: Exception) {
@@ -133,6 +132,26 @@ fun main() = runBlocking {
     heartbeatJob.cancelAndJoin()
     reaperJob.cancelAndJoin()
 }
+
+// Every crawler meter, wired to Redis the way main uses them (also used by the /metrics boot test).
+fun crawlerMetrics(registry: MeterRegistry, redis: RedisClient, workers: Int, processingKeys: List<String>) =
+    CrawlerMetrics(
+        registry,
+        workersConfigured = workers,
+        version = crawlerVersion(),
+        frontierSize = { redis.frontierSize() },
+        domainsTracked = { redis.domainsTracked() },
+        domainsHeld = { redis.domainsHeld() },
+        inflight = { redis.processingLength(processingKeys) },
+        deadSize = { redis.deadSize() },
+        claimed = { redis.claimedCount() },
+    )
+
+// Project version, written into crawler-version.properties at build time; "dev" if the resource is missing.
+fun crawlerVersion(): String =
+    CrawlerMetrics::class.java.getResourceAsStream("/crawler-version.properties")
+        ?.use { java.util.Properties().apply { load(it) }.getProperty("version") }
+        ?: "dev"
 
 data class Parsed_pages(val title: String, val urlFinal: String, val content: String, val links: List<String>)
 
@@ -215,10 +234,15 @@ suspend fun runWorker(
                 is Claim.Url -> {
                     emptySince = null
                     claimed = claim
-                    process(claim)
-                    // Only reached when processing really finished. NonCancellable so a URL that did finish is
-                    // still acked if cancellation arrives right now.
-                    withContext(NonCancellable) { redisClient.ackUrl(processingKey, claim.host, claim.url) }
+                    metrics.workerBusy()
+                    try {
+                        process(claim)
+                        // Only reached when processing really finished. NonCancellable so a URL that did finish is
+                        // still acked if cancellation arrives right now.
+                        withContext(NonCancellable) { redisClient.ackUrl(processingKey, claim.host, claim.url) }
+                    } finally {
+                        metrics.workerIdle()
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -226,6 +250,7 @@ suspend fun runWorker(
             // drain (or, if the process dies first, another instance's reaper) puts it back in its frontier.
             throw e
         } catch (e: Exception) {
+            metrics.recordWorkerError(e)
             log.warn("worker $workerId failed on a URL", e)
             // This instance is alive, so the reaper would never reclaim the URL: give it back now.
             claimed?.let { recoverFailedUrl(redisClient, processingKey, it, settings.maxAttempts, metrics) }
@@ -245,6 +270,7 @@ private suspend fun recoverLeftovers(redisClient: RedisClient, processingKey: St
             else -> recovered++
         }
     }
+    metrics.recordLeftoversRecovered(recovered)
     if (recovered > 0) log.info("Recovered $recovered URLs left in $processingKey by a crashed process")
 }
 
@@ -256,7 +282,9 @@ private suspend fun recoverFailedUrl(
     metrics: CrawlerMetrics,
 ) {
     try {
-        if (redisClient.retryFailed(processingKey, claim.host, claim.url, maxAttempts) == RequeueResult.DEAD_LETTERED) {
+        val result = redisClient.retryFailed(processingKey, claim.host, claim.url, maxAttempts)
+        metrics.recordRetry(result)
+        if (result == RequeueResult.DEAD_LETTERED) {
             metrics.recordDeadLettered()
             log.warn("${claim.url} failed more than $maxAttempts times, moved to ${RedisKeys.DEAD}")
         }
@@ -304,14 +332,32 @@ class CrawlContext(
 // next request to the host can start as soon as its crawl delay has passed. The release is in a finally under
 // NonCancellable, so it runs exactly once per claim on every path: success, failure, disallowed, cancellation.
 suspend fun processUrl(claim: Claim.Url, workerId: String, ctx: CrawlContext) {
-    val slotStart = System.nanoTime()
+    val start = System.nanoTime()
+    val result = try {
+        handleUrl(claim, workerId, ctx, start)
+    } catch (e: CancellationException) {
+        throw e                                              // shutdown: not an outcome of the URL
+    } catch (e: Exception) {
+        ctx.metrics.recordUrl(UrlResult.ERROR, System.nanoTime() - start)
+        throw e
+    }
+    ctx.metrics.recordUrl(result, System.nanoTime() - start)
+}
+
+private suspend fun handleUrl(claim: Claim.Url, workerId: String, ctx: CrawlContext, slotStart: Long): UrlResult {
     var requestedHost = false            // did this slot send any request to the host?
     var robotsDelayMs: Long? = null
 
     val page = try {
         val policy = ctx.robots.policyFor(claim.url, claim.host) { requestedHost = true }
         robotsDelayMs = policy?.crawlDelayMs
-        if (!ctx.robots.isAllowed(policy, claim.url)) return
+        val decision = when {
+            policy == null -> RobotsDecision.UNAVAILABLE
+            ctx.robots.isAllowed(policy, claim.url) -> RobotsDecision.ALLOWED
+            else -> RobotsDecision.DISALLOWED
+        }
+        ctx.metrics.recordRobotsDecision(decision)
+        if (decision == RobotsDecision.DISALLOWED) return UrlResult.DISALLOWED
         requestedHost = true
         ctx.fetcher.fetch(claim.url)
     } finally {
@@ -321,12 +367,13 @@ suspend fun processUrl(claim: Claim.Url, workerId: String, ctx: CrawlContext) {
         }
     }
 
-    val parsed = page?.let { parseHtml(it, claim.url) } ?: return
+    val parsed = page?.let { parseHtml(it, claim.url, ctx.metrics) } ?: return UrlResult.NO_PAGE
     // Redirects are followed: remember the final URL so a link to it isn't crawled again.
     if (parsed.urlFinal != claim.url) normalizeUrl(parsed.urlFinal)?.let { ctx.redis.markVisitedIfNew(it.url) }
 
-    try {
+    val saved = try {
         ctx.metrics.timeIndex { ctx.savePage(claim.url, parsed.title, parsed.content) }
+        true
     }
     catch (e: CancellationException){
         throw e
@@ -334,18 +381,21 @@ suspend fun processUrl(claim: Claim.Url, workerId: String, ctx: CrawlContext) {
     catch (e: Exception) {
         log.error("Could not save ${claim.url}", e)
         ctx.metrics.recordIndexError()
+        false
     }
 
     // Normalise every link (skips mailto:, javascript:, malformed hrefs) and hand them all to ENQUEUE at once:
     // it checks scope and visited atomically. No robots check here; that happens inside each host's slot.
     val links = parsed.links.mapNotNull { normalizeUrl(it) }.distinctBy { it.url }
     if (links.isNotEmpty()) ctx.metrics.recordEnqueue(ctx.redis.enqueue(links))
+    return if (saved) UrlResult.SAVED else UrlResult.ERROR
 }
 
 // robots.txt Crawl-delay if it set one, else our minimum; always within [min, max].
 private fun cooldownMs(host: String, robotsDelayMs: Long?, ctx: CrawlContext): Long {
     val wanted = robotsDelayMs ?: ctx.minCrawlDelayMs
     if (wanted > ctx.maxCrawlDelayMs) {
+        ctx.metrics.recordCooldownCapped()
         log.info("$host asks for a crawl delay of $wanted ms; capped at ${ctx.maxCrawlDelayMs} ms")
     }
     return wanted.coerceIn(ctx.minCrawlDelayMs, ctx.maxCrawlDelayMs)
@@ -355,16 +405,18 @@ private suspend fun releaseSlot(host: String, workerId: String, delayMs: Long, s
     ctx.metrics.recordSlot(System.nanoTime() - slotStartNanos)
     if (!ctx.redis.release(host, workerId, delayMs)) {
         // Our hold expired during the slot and someone else may own the host now: their cooldown stands.
+        ctx.metrics.recordReleaseFenced()
         log.warn("worker $workerId: hold on $host expired before release")
     }
 }
 
 suspend fun Parser(url: String, client: HttpClient, metrics: CrawlerMetrics): Parsed_pages? {
     val fetched = fetchPage(url, client, metrics) ?: return null      // network step, records its own metric
-    return parseHtml(fetched, url)
+    return parseHtml(fetched, url, metrics)
 }
 
-private suspend fun parseHtml(fetched: FetchedPage, url: String): Parsed_pages? {
+private suspend fun parseHtml(fetched: FetchedPage, url: String, metrics: CrawlerMetrics): Parsed_pages? {
+    val start = System.nanoTime()
     return try {
         withContext(Dispatchers.Default) {
             val doc = Jsoup.parse(fetched.html, fetched.finalUrl)
@@ -380,29 +432,35 @@ private suspend fun parseHtml(fetched: FetchedPage, url: String): Parsed_pages? 
     } catch (e: Exception) {
         log.warn("Failed to parse $url", e)
         null
+    } finally {
+        metrics.recordParse(System.nanoTime() - start)
     }
 }
 
 private suspend fun fetchPage(url: String, client: HttpClient, metrics: CrawlerMetrics): FetchedPage? {
     val start = System.nanoTime()
     return try {
-        val page = client.prepareGet(url) {
+        val (outcome, page) = client.prepareGet(url) {
             header(HttpHeaders.Accept, "text/html")
         }.execute { response ->
+            val status = response.status.value
             val contentType = response.contentType()
-            if (response.status != HttpStatusCode.OK ||
-                contentType == null || !contentType.match(ContentType.Text.Html)
-            ) {
-                null
-            } else {
-                FetchedPage(response.request.url.toString(), response.bodyAsText())
+            when {
+                status in 300..399 -> FetchOutcome.HTTP_3XX_OTHER to null    // a redirect the client did not follow
+                status in 400..499 -> FetchOutcome.HTTP_4XX to null
+                status >= 500 -> FetchOutcome.HTTP_5XX to null
+                status != 200 || contentType == null || !contentType.match(ContentType.Text.Html) ->
+                    FetchOutcome.NOT_HTML to null
+                else -> {
+                    // Read as bytes to measure the size, then decode as bodyAsText would.
+                    val bytes = response.bodyAsBytes()
+                    metrics.recordPageBytes(bytes.size)
+                    FetchOutcome.SUCCESS to FetchedPage(response.request.url.toString(), String(bytes, response.charset() ?: Charsets.UTF_8))
+                }
             }
         }
         // Exactly one record per fetch, on the normal path
-        metrics.recordFetch(
-            if (page != null) FetchOutcome.SUCCESS else FetchOutcome.ERROR,
-            System.nanoTime() - start
-        )
+        metrics.recordFetch(outcome, System.nanoTime() - start)
         page
     } catch (e: CancellationException) {
         throw e                                              // shutdown: don't record
@@ -411,7 +469,8 @@ private suspend fun fetchPage(url: String, client: HttpClient, metrics: CrawlerM
             is HttpRequestTimeoutException,
             is ConnectTimeoutException,
             is SocketTimeoutException -> FetchOutcome.TIMEOUT
-            else -> FetchOutcome.ERROR
+            is SendCountExceedException -> FetchOutcome.HTTP_3XX_OTHER    // too many redirects
+            else -> FetchOutcome.NETWORK_ERROR
         }
         metrics.recordFetch(outcome, System.nanoTime() - start)
         null

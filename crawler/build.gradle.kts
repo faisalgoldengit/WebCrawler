@@ -24,3 +24,10 @@ dependencies {
 application {
     mainClass.set("org.example.MainKt")
 }
+
+// crawler.instance.info{version}: the project version, filled into the resource at build time.
+tasks.processResources {
+    val version = project.version.toString()
+    inputs.property("version", version)
+    filesMatching("crawler-version.properties") { expand("version" to version) }
+}

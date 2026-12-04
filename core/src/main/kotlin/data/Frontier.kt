@@ -3,7 +3,13 @@ package org.example.data
 // Result of CLAIM: a URL whose host this worker now holds, how long until some host is ready,
 // nothing to crawl at all, or the page cap reached.
 sealed interface Claim {
-    data class Url(val host: String, val url: String) : Claim
+    // lateMs: how long the host had been ready before this claim (waiting for a free worker). Not part of equality.
+    data class Url(val host: String, val url: String) : Claim {
+        var lateMs: Long = 0L
+            private set
+
+        constructor(host: String, url: String, lateMs: Long) : this(host, url) { this.lateMs = lateMs }
+    }
     data class Wait(val ms: Long) : Claim
     data object Empty : Claim
     data object Cap : Claim

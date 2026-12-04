@@ -29,8 +29,8 @@ fun robotsClient(robotsTxt: String? = null) = HttpClient(MockEngine {
     if (robotsTxt == null) respond("", HttpStatusCode.NotFound) else respond(robotsTxt, HttpStatusCode.OK)
 })
 
-fun testRobots(redis: RedisClient, robotsTxt: String? = null) =
-    RobotsTxtService(redis, robotsClient(robotsTxt), botName = "TestBot")
+fun testRobots(redis: RedisClient, robotsTxt: String? = null, metrics: CrawlerMetrics? = null) =
+    RobotsTxtService(redis, robotsClient(robotsTxt), botName = "TestBot", metrics = metrics)
 
 const val SIMPLE_HTML = "<html><head><title>t</title></head><body>hello</body></html>"
 
@@ -38,7 +38,7 @@ fun testContext(
     redis: RedisClient,
     fetcher: PageFetcher,
     metrics: CrawlerMetrics,
-    robots: RobotsTxtService = testRobots(redis),
+    robots: RobotsTxtService = testRobots(redis, metrics = metrics),
     minCrawlDelayMs: Long = 200,
     maxCrawlDelayMs: Long = 30_000,
 ) = CrawlContext(redis, robots, fetcher, savePage = { _, _, _ -> }, metrics, minCrawlDelayMs, maxCrawlDelayMs)

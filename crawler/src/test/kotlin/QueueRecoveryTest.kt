@@ -53,7 +53,7 @@ class QueueRecoveryTest {
 
         val result = reapOnce(redis, maxAttempts = 3)
 
-        assertEquals(ReapResult(requeued = 2, deadLettered = 0), result)
+        assertEquals(ReapResult(requeued = 2, deadLettered = 0, deadInstances = 1), result)
         assertEquals(listOf("https://a.test/1"), frontier("a.test"))
         assertEquals(listOf("https://b.test/1"), frontier("b.test"))
         assertEquals(setOf("a.test", "b.test"), raw.zrange(RedisKeys.DOMAINS_READY, 0, -1).toSet())
@@ -81,10 +81,10 @@ class QueueRecoveryTest {
         // Each round: a worker claims the URL, its process dies (no heartbeat), the reaper recovers it.
         repeat(3) {
             redis.claim(workerId, key, holdMs = 0, maxPages = 1_000)
-            assertEquals(ReapResult(requeued = 1, deadLettered = 0), reapOnce(redis, maxAttempts = 3))
+            assertEquals(ReapResult(requeued = 1, deadLettered = 0, deadInstances = 1), reapOnce(redis, maxAttempts = 3))
         }
         redis.claim(workerId, key, holdMs = 0, maxPages = 1_000)
-        assertEquals(ReapResult(requeued = 0, deadLettered = 1), reapOnce(redis, maxAttempts = 3))
+        assertEquals(ReapResult(requeued = 0, deadLettered = 1, deadInstances = 1), reapOnce(redis, maxAttempts = 3))
 
         assertEquals(listOf("https://a.test/poison"), raw.lrange(RedisKeys.DEAD, 0, -1))
         assertEquals(emptyList(), frontier("a.test"))

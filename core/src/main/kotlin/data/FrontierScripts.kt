@@ -73,12 +73,13 @@ internal object FrontierScripts {
     // KEYS[1] = processing list; ARGV = workerId, holdMs, maxPages.
     // Takes the ready host with the lowest score (fair round-robin), moves its oldest URL into the processing
     // list and holds the host for holdMs (the score doubles as the hold expiry, so a crashed holder's host
-    // becomes claimable again on its own). Returns {'URL', host, url} | {'WAIT', ms} | {'EMPTY'} | {'CAP'}.
+    // becomes claimable again on its own). Returns {'URL', host, url, lateMs} | {'WAIT', ms} | {'EMPTY'} | {'CAP'},
+    // where lateMs = now - score: how long the host had been ready before a worker took it.
     val CLAIM = script(RedisMetrics.Script.CLAIM, """
         if tonumber(redis.call('GET', CLAIMED) or '0') >= tonumber(ARGV[3]) then return {'CAP'} end
         local now = now_ms()
         for _ = 1, 10 do
-          local c = redis.call('ZRANGEBYSCORE', READY, '-inf', now, 'LIMIT', 0, 1)
+          local c = redis.call('ZRANGEBYSCORE', READY, '-inf', now, 'WITHSCORES', 'LIMIT', 0, 1)
           if #c == 0 then break end
           local host = c[1]
           local url = redis.call('RPOP', FRONTIER .. host)
@@ -88,7 +89,7 @@ internal object FrontierScripts {
             redis.call('INCR', CLAIMED)
             redis.call('ZADD', READY, 'XX', now + tonumber(ARGV[2]), host)
             redis.call('HSET', HOLDER, host, ARGV[1])
-            return {'URL', host, url}
+            return {'URL', host, url, tostring(math.max(0, now - tonumber(c[2])))}
           end
           -- Ready and empty: the only place a host stops being tracked. Held or cooling hosts are never removed.
           redis.call('ZREM', READY, host)

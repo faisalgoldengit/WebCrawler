@@ -153,7 +153,7 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
                 val reply = jedis.run(FrontierScripts.CLAIM, listOf(processingKey),
                     listOf(workerId, holdMs.toString(), maxPages.toString())) as List<*>
                 when (reply[0]) {
-                    "URL" -> Claim.Url(reply[1] as String, reply[2] as String)
+                    "URL" -> Claim.Url(reply[1] as String, reply[2] as String, (reply[3] as String).toDouble().toLong())
                     "WAIT" -> Claim.Wait((reply[1] as String).toDouble().toLong())
                     "EMPTY" -> Claim.Empty
                     else -> Claim.Cap
@@ -268,6 +268,8 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
     fun frontierSize(): Long = pool.resource.use { jedis -> jedis.get(RedisKeys.FRONTIER_SIZE)?.toLong() ?: 0L }
     fun domainsTracked(): Long = pool.resource.use { jedis -> jedis.zcard(RedisKeys.DOMAINS_READY) }
     fun domainsHeld(): Long = pool.resource.use { jedis -> jedis.hlen(RedisKeys.DOMAINS_HOLDER) }
+    fun deadSize(): Long = pool.resource.use { jedis -> jedis.llen(RedisKeys.DEAD) }
+    fun claimedCount(): Long = pool.resource.use { jedis -> jedis.get(RedisKeys.CLAIMED)?.toLong() ?: 0L }
 
     fun close() = pool.close()
 

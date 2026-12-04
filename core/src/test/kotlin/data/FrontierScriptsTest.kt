@@ -131,6 +131,16 @@ class FrontierScriptsTest {
     }
 
     @Test
+    fun `claim reports how long the host had been ready`() = runBlocking {
+        redis.seed(listOf(n("https://a.com/1")))
+        raw.zadd(RedisKeys.DOMAINS_READY, (redisNowMs() - 5_000).toDouble(), "a.com")   // ready 5 s ago
+
+        val claim = redis.claim(w1, p1, holdMs = 60_000, maxPages = 100) as Claim.Url
+
+        assertTrue(claim.lateMs in 5_000..6_000, "lateMs ${claim.lateMs}")
+    }
+
+    @Test
     fun `a held host is never claimed and wait reports the time left`() = runBlocking {
         redis.seed(listOf(n("https://a.com/1"), n("https://a.com/2")))
         redis.claim(w1, p1, holdMs = 3_000, maxPages = 100)
