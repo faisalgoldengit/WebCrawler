@@ -69,7 +69,7 @@ Env vars: `API_HOST` (0.0.0.0), `API_PORT` (8080), `DB_POOL_SIZE` (10), plus the
 |--------|------|-------------|
 | GET  | `/health` | `{"status":"UP"}`; doesn't touch the DB |
 | GET  | `/api/v1/search?q=love&limit=10&offset=0` | Postgres full-text search (`plainto_tsquery`, ranked, with highlighted snippet). `limit` 1–100, default 10 |
-| GET  | `/api/v1/stats` | `pagesIndexed`, `queueLength` (URLs waiting across all host frontiers), `visitedUrls` |
+| GET  | `/api/v1/stats` | `pagesIndexed`, `visitedUrls`, `frontierSize` (URLs waiting across all host frontiers; `queueLength` is the same number, kept for old clients), `hostsTracked`, `hostsHeld`, `claimed`, `deadLettered`, `inflight`, `liveInstances`, `topHosts` (up to 10 hosts with the most queued URLs; `topHostsTruncated: true` when more than 1,000 hosts are tracked and the list was skipped) |
 | POST | `/api/v1/seeds` | Body `{"urls":["https://..."]}` (1–100 http(s) URLs). Adds their hosts to the crawl scope and enqueues them; returns **202** with `accepted` / `alreadySeen` |
 
 Every error is JSON: `{"error":"validation_failed","message":"...","details":["..."]}`.
@@ -116,7 +116,29 @@ All settings are environment variables, validated at startup (a bad value stops 
 | `MAX_ATTEMPTS` | 3 | Recoveries before a URL goes to `crawler:dead` |
 | `INSTANCE_ID` | `<hostname>-<pid>-<random>` | Owner of this instance's processing lists |
 | `USER_AGENT` | `FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler#about-the-crawler)` | Sent on every request; must look like `Name/version (+http...)`. Its product token (`FaisalCrawler`) is matched against robots.txt groups |
-| `METRICS_PORT` | 8081 | Prometheus `/metrics` |
+| `METRICS_PORT` | 8081 | Prometheus `/metrics`. Give each instance on one machine its own port: Prometheus scrapes 8081, 8082 and 8083 |
+
+## Observability
+
+Both processes expose Prometheus metrics: the API at `:8080/metrics`, each crawler at `:METRICS_PORT/metrics`. Both include JVM, GC, thread, CPU, HikariCP (`pool` = `crawler-db` / `api-db`) and Jedis pool meters. The rules every meter follows are in the comment at the top of each metrics class (`CrawlerMetrics`, `SearchMetrics`, `ApiMetrics`, `RedisMetrics`). In short: tags come from small fixed sets, never a URL, host or query.
+
+Start Prometheus, Grafana, `redis_exporter` and `postgres-exporter` (they expect Redis and Postgres on your machine; see the variables at the top of the compose file):
+
+```bash
+cd monitoring && docker compose up -d
+# Grafana http://localhost:3000 (folder "WebCrawler"), Prometheus http://localhost:9090
+METRICS_PORT=8081 ./gradlew :crawler:run     # second instance, in another terminal: METRICS_PORT=8082
+DB_PASSWORD=postgres ./gradlew :api:run
+k6 run -e RATE=50 -e DURATION=5m loadtest/search-test.js
+```
+
+| Dashboard | Answers |
+|---|---|
+| **Crawler overview** | Is the crawl progressing (pages/s by outcome, frontier size)? Are **workers or hosts the bottleneck**? Compare *Workers busy vs configured* with *Claim lateness p95*: busy ≈ configured and high lateness means add workers; idle workers, mostly `wait` claims and lateness ≈ 0 mean the hosts' crawl delays are the limit. Where does a URL's time go (fetch / parse / index / slot p95)? Is anything failing (dead-lettered, reaper requeued, release fenced, worker errors)? Is Redis slow (script p95)? |
+| **Search API** | Traffic and p50/p95/p99 latency by route and status. Is search slow **because of `count(*)`** (`search.db.count` vs `search.db.hits` p95 by number of terms)? How many searches find nothing? Which error codes are returned? |
+| **Infrastructure** | Is a **DB pool saturated** (Hikari pending > 0, acquire p95)? Redis connection waiters, JVM heap and GC pauses per process, Redis memory and ops/s, Postgres connections and database size. |
+
+`monitoring/prometheus/alerts.yml` defines alerts (visible at http://localhost:9090/alerts; there is no Alertmanager). They cover URLs being dead-lettered, no URL claimed for 5 minutes while the frontier has work (and the page cap is not the reason), index errors, heartbeat failures, Hikari connections pending for over a minute, and fenced releases.
 
 ## Architecture Overview
 
