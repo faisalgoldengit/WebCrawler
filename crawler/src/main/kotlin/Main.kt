@@ -1,6 +1,7 @@
 package org.example
 
 import io.ktor.client.*
+import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.cio.*
 import io.ktor.client.network.sockets.ConnectTimeoutException
 import io.ktor.client.plugins.*
@@ -48,15 +49,7 @@ fun main() = runBlocking {
     java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kolkata"))
     val config = Config.fromEnv()
     DatabaseFactory.init(config.dbUrl, config.dbUser, config.dbPassword)
-    val client = HttpClient(CIO) {
-
-        install(HttpTimeout) {
-            connectTimeoutMillis = 5_000    // connecting to the server
-            socketTimeoutMillis  = 10_000   // max silence between two data packets
-            requestTimeoutMillis = config.requestTimeoutMs
-        }
-        install(UserAgent) { agent = config.userAgent }   // robots.txt and pages alike
-    }
+    val client = crawlerHttpClient(CIO.create(), config.userAgent, config.requestTimeoutMs)
     // Leave connection headroom above the worker count for acks, the heartbeat and the reaper.
     val redisClient = RedisClient(config.redisHost, config.redisPort, maxTotal = config.workers + 8)
     val robotService = RobotsTxtService(redisClient, client, config.botName)
@@ -277,6 +270,16 @@ private suspend fun recoverFailedUrl(
 data class FetchedPage(val finalUrl: String, val html: String)
 
 // The network step, injectable so tests need no network. null = no usable HTML page (non-200, not HTML, error).
+// The one client for robots.txt and pages, so both carry the same User-Agent and timeouts.
+fun crawlerHttpClient(engine: HttpClientEngine, userAgent: String, requestTimeoutMs: Long) = HttpClient(engine) {
+    install(HttpTimeout) {
+        connectTimeoutMillis = 5_000    // connecting to the server
+        socketTimeoutMillis  = 10_000   // max silence between two data packets
+        requestTimeoutMillis = requestTimeoutMs
+    }
+    install(UserAgent) { agent = userAgent }
+}
+
 fun interface PageFetcher {
     suspend fun fetch(url: String): FetchedPage?
 }
