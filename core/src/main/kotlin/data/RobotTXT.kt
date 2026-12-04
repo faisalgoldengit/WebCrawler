@@ -36,7 +36,7 @@ data class RobotPolicy(
 
 
 class RobotTXTparser{
-    fun parse(content:String,userAgent:String): RobotPolicy{
+    fun parse(content:String,botName:String): RobotPolicy{
         val lines = content.lines().map { it.trim() }
         val blocks = mutableListOf<Triple<List<String>, MutableList<RobotsRule>,Long?>>()
         var currentAgents = mutableListOf<String>()
@@ -72,8 +72,8 @@ class RobotTXTparser{
             }
         }
         flush()
-        // Groups are matched on the product token ("FaisalCrawler" in "FaisalCrawler/1.0 (+https://...)").
-        val token = userAgent.substringBefore('/').trim().lowercase()
+        // Groups are matched case-insensitively on the product token; a full UA string is cut down to it.
+        val token = botName.substringBefore('/').trim().lowercase()
         val exact = blocks.firstOrNull { it.first.contains(token) }
         val wildcard = blocks.firstOrNull { it.first.contains("*") }
         val chosen = exact ?: wildcard

@@ -83,4 +83,60 @@ class RobotTxtParserTest {
         assertEquals(listOf("https://example.com/sitemaps.xml"),policy.sitemaps)
     }
 
+    @Test
+    fun `our group is matched case-insensitively`(){
+        val txt = """
+            User-agent: faisalcrawler
+            Disallow: /mine
+          """.trimIndent()
+        val policy = parser.parse(txt,"FaisalCrawler")
+
+        assertEquals(listOf(RobotsRule("/mine", allow = false)),policy.rules)
+    }
+
+    @Test
+    fun `our group wins over wildcard even when wildcard comes first`(){
+        val txt = """
+            User-agent: *
+            Disallow: /
+            Crawl-delay: 1
+
+            User-agent: FAISALCRAWLER
+            Disallow: /mine
+            Crawl-delay: 5
+          """.trimIndent()
+        val policy = parser.parse(txt,"FaisalCrawler")
+
+        assertEquals(listOf(RobotsRule("/mine", allow = false)),policy.rules)
+        assertEquals(5000L,policy.crawlDelayMs)
+    }
+
+    @Test
+    fun `wildcard group applies when no group names us`(){
+        val txt = """
+            User-agent: OtherBot
+            Disallow: /mine
+
+            User-agent: *
+            Disallow: /all
+          """.trimIndent()
+        val policy = parser.parse(txt,"FaisalCrawler")
+
+        assertEquals(listOf(RobotsRule("/all", allow = false)),policy.rules)
+    }
+
+    @Test
+    fun `full user agent string is matched on its product token`(){
+        val txt = """
+            User-agent: FaisalCrawler
+            Disallow: /mine
+
+            User-agent: *
+            Disallow: /all
+          """.trimIndent()
+        val policy = parser.parse(txt,"FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler#about-the-crawler)")
+
+        assertEquals(listOf(RobotsRule("/mine", allow = false)),policy.rules)
+    }
+
 }

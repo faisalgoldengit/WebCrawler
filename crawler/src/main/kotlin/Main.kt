@@ -59,7 +59,7 @@ fun main() = runBlocking {
     }
     // Leave connection headroom above the worker count for acks, the heartbeat and the reaper.
     val redisClient = RedisClient(config.redisHost, config.redisPort, maxTotal = config.workers + 8)
-    val robotService = RobotsTxtService(redisClient, client, config.userAgent)
+    val robotService = RobotsTxtService(redisClient, client, config.botName)
     val meterRegistry = createMeterRegistry("webcrawler-crawler")
     val processingKeys = (0 until config.workers).map { RedisKeys.processing(workerId(config.instanceId, it)) }
     val metrics = CrawlerMetrics(

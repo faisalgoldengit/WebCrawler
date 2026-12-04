@@ -30,7 +30,7 @@ fun robotsClient(robotsTxt: String? = null) = HttpClient(MockEngine {
 })
 
 fun testRobots(redis: RedisClient, robotsTxt: String? = null) =
-    RobotsTxtService(redis, robotsClient(robotsTxt), userAgent = "TestBot/1.0")
+    RobotsTxtService(redis, robotsClient(robotsTxt), botName = "TestBot")
 
 const val SIMPLE_HTML = "<html><head><title>t</title></head><body>hello</body></html>"
 

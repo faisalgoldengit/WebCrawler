@@ -12,7 +12,7 @@ import kotlin.coroutines.cancellation.CancellationException
 class RobotsTxtService(
     private val redis: RedisClient,
     private val httpClient: HttpClient,
-    private val userAgent: String,
+    private val botName: String,        // product token matched against robots.txt groups
     private val maxCachedHosts: Int = 1_000,
 ) {
     private val parser = RobotTXTparser()
@@ -65,7 +65,7 @@ class RobotsTxtService(
         // Common practice: treat as temporarily disallowed with a SHORT TTL, so you retry soon
         // rather than caching "allow all" for 24h based on a fluke.
         return if (content != null) {
-            val policy = parser.parse(content, userAgent)
+            val policy = parser.parse(content, botName)
             redis.cacheRobotsTxt(host, policy, ttl = 86400)
             Entry(policy, now + 86_400_000)
         } else {
