@@ -28,14 +28,19 @@ fun main() {
     java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kolkata"))
     val config = ApiConfig.fromEnv()
 
+    // First, so the DB and Redis pools register their meters in it.
+    val meterRegistry = createMeterRegistry("webcrawler-api")
+
     // One HikariCP pool for the whole API process; every request borrows from it.
     // init() also runs Flyway migrations, so the `pages` table exists even if the API starts
     // before the crawler ever has.
-    DatabaseFactory.init(config.shared.dbUrl, config.shared.dbUser, config.shared.dbPassword, maxPool = config.dbPoolSize)
+    DatabaseFactory.init(
+        config.shared.dbUrl, config.shared.dbUser, config.shared.dbPassword, maxPool = config.dbPoolSize,
+        poolName = "api-db", registry = meterRegistry,
+    )
     val dataSource = DatabaseFactory.dataSource
-    val redis = RedisClient(config.shared.redisHost, config.shared.redisPort)
+    val redis = RedisClient(config.shared.redisHost, config.shared.redisPort, registry = meterRegistry)
 
-    val meterRegistry = createMeterRegistry("webcrawler-api", bindJvmMetrics = false)
     val searchMetrics = SearchMetrics(meterRegistry)
 
     embeddedServer(Netty, port = config.port, host = config.host) {

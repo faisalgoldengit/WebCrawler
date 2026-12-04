@@ -10,6 +10,8 @@ import redis.clients.jedis.params.ScanParams
 import redis.clients.jedis.params.SetParams
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import io.micrometer.core.instrument.MeterRegistry
+import org.example.metrics.RedisMetrics
 import java.util.concurrent.ConcurrentHashMap
 
 private val log = org.slf4j.LoggerFactory.getLogger("RedisClient")
@@ -63,7 +65,8 @@ object RedisKeys {
 
 // host/port default to localhost:6379; the API and the crawler pass the values from REDIS_HOST / REDIS_PORT.
 // The crawler sizes maxTotal above its worker count so the heartbeat never waits for a connection.
-class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 32){
+// With a registry, the pool and every frontier script are measured (see RedisMetrics).
+class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 32, registry: MeterRegistry? = null){
     private val pool = JedisPool(
         JedisPoolConfig().apply {
             this.maxTotal = maxTotal
@@ -73,6 +76,11 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
         },
         host, port
     )
+
+    private val metrics = registry?.let { RedisMetrics(it, { pool.numActive }, { pool.numIdle }, { pool.numWaiters }) }
+
+    private fun <T> timed(script: RedisMetrics.Script, block: () -> T): T =
+        if (metrics == null) block() else metrics.time(script, block)
 
     suspend fun markVisitedIfNew(url:String):Boolean=withContext(Dispatchers.IO) {
         pool.resource.use { jedis ->
@@ -163,10 +171,12 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
     // Completion: the URL leaves the processing list and its crash counter is cleared.
     suspend fun ackUrl(processingKey: String, host: String, url: String) = withContext(Dispatchers.IO) {
         pool.resource.use { jedis ->
-            jedis.multi().use { tx ->
-                tx.lrem(processingKey, 1, RedisKeys.payload(host, url))
-                tx.hdel(RedisKeys.ATTEMPTS, url)
-                tx.exec()
+            timed(RedisMetrics.Script.ACK) {
+                jedis.multi().use { tx ->
+                    tx.lrem(processingKey, 1, RedisKeys.payload(host, url))
+                    tx.hdel(RedisKeys.ATTEMPTS, url)
+                    tx.exec()
+                }
             }
         }
     }
@@ -270,10 +280,12 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
             scriptLoad(script.source)
             loadedScripts += script.sha
         }
-        return try {
-            evalsha(script.sha, keys, args)
-        } catch (e: JedisNoScriptException) {
-            eval(script.source, keys, args)
+        return timed(script.name) {
+            try {
+                evalsha(script.sha, keys, args)
+            } catch (e: JedisNoScriptException) {
+                eval(script.source, keys, args)
+            }
         }
     }
 

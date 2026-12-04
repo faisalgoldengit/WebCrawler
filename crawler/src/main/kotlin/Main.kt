@@ -48,12 +48,13 @@ private val log = org.slf4j.LoggerFactory.getLogger("Crawler")   // you already 
 fun main() = runBlocking {
     java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kolkata"))
     val config = Config.fromEnv()
-    DatabaseFactory.init(config.dbUrl, config.dbUser, config.dbPassword)
+    // First, so the DB and Redis pools register their meters in it.
+    val meterRegistry = createMeterRegistry("webcrawler-crawler")
+    DatabaseFactory.init(config.dbUrl, config.dbUser, config.dbPassword, poolName = "crawler-db", registry = meterRegistry)
     val client = crawlerHttpClient(CIO.create(), config.userAgent, config.requestTimeoutMs)
     // Leave connection headroom above the worker count for acks, the heartbeat and the reaper.
-    val redisClient = RedisClient(config.redisHost, config.redisPort, maxTotal = config.workers + 8)
+    val redisClient = RedisClient(config.redisHost, config.redisPort, maxTotal = config.workers + 8, registry = meterRegistry)
     val robotService = RobotsTxtService(redisClient, client, config.botName)
-    val meterRegistry = createMeterRegistry("webcrawler-crawler")
     val processingKeys = (0 until config.workers).map { RedisKeys.processing(workerId(config.instanceId, it)) }
     val metrics = CrawlerMetrics(
         meterRegistry,

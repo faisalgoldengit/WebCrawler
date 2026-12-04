@@ -1,9 +1,11 @@
 package org.example.data
 
+import org.example.metrics.RedisMetrics
 import java.security.MessageDigest
 
-// A Lua script with its SHA1, the id EVALSHA uses (the same value SCRIPT LOAD returns).
-class LuaScript(val source: String) {
+// A Lua script with its SHA1, the id EVALSHA uses (the same value SCRIPT LOAD returns), and the name its
+// metrics are tagged with.
+class LuaScript(val name: RedisMetrics.Script, val source: String) {
     val sha: String = MessageDigest.getInstance("SHA-1").digest(source.toByteArray()).joinToString("") { "%02x".format(it) }
 }
 
@@ -53,11 +55,11 @@ internal object FrontierScripts {
         end
     """.trimIndent()
 
-    private fun script(body: String) = LuaScript(PRELUDE + "\n" + body.trimIndent())
+    private fun script(name: RedisMetrics.Script, body: String) = LuaScript(name, PRELUDE + "\n" + body.trimIndent())
 
     // ARGV = host1, url1, host2, url2, ... -> one status per pair: 1 new, 0 duplicate, -1 out of scope.
     // Scope is checked before SADD so an out-of-scope URL is not marked visited (it could come into scope later).
-    val ENQUEUE = script("""
+    val ENQUEUE = script(RedisMetrics.Script.ENQUEUE, """
         local now, res = now_ms(), {}
         for i = 1, #ARGV, 2 do
           local host, url = ARGV[i], ARGV[i + 1]
@@ -72,7 +74,7 @@ internal object FrontierScripts {
     // Takes the ready host with the lowest score (fair round-robin), moves its oldest URL into the processing
     // list and holds the host for holdMs (the score doubles as the hold expiry, so a crashed holder's host
     // becomes claimable again on its own). Returns {'URL', host, url} | {'WAIT', ms} | {'EMPTY'} | {'CAP'}.
-    val CLAIM = script("""
+    val CLAIM = script(RedisMetrics.Script.CLAIM, """
         if tonumber(redis.call('GET', CLAIMED) or '0') >= tonumber(ARGV[3]) then return {'CAP'} end
         local now = now_ms()
         for _ = 1, 10 do
@@ -100,7 +102,7 @@ internal object FrontierScripts {
     // ARGV = host, workerId, delayMs. Fencing: only the current holder may release, so a worker whose hold
     // expired (and whose host someone else now holds) cannot shorten the new holder's slot. The host stays in
     // READY even with an empty frontier so URLs arriving during the cooldown still respect it.
-    val RELEASE = script("""
+    val RELEASE = script(RedisMetrics.Script.RELEASE, """
         if redis.call('HGET', HOLDER, ARGV[1]) ~= ARGV[2] then return 0 end
         redis.call('HDEL', HOLDER, ARGV[1])
         redis.call('ZADD', READY, 'XX', now_ms() + tonumber(ARGV[3]), ARGV[1])
@@ -109,21 +111,21 @@ internal object FrontierScripts {
 
     // KEYS[1] = processing list; ARGV = payload, maxAttempts. Live worker, unexpected exception.
     // LREM first: if the payload is already gone, nothing is pushed (0 = not found), so no duplicate.
-    val RETRY = script("""
+    val RETRY = script(RedisMetrics.Script.RETRY, """
         if redis.call('LREM', KEYS[1], 1, ARGV[1]) == 0 then return 0 end
         return requeue_or_dead(ARGV[1], tonumber(ARGV[2]))
     """)
 
     // KEYS[1] = processing list of a dead instance; ARGV = maxAttempts. One element per call (0 = list empty):
     // two reapers on the same list each pop different elements, so nothing moves twice and no lock is needed.
-    val REAP = script("""
+    val REAP = script(RedisMetrics.Script.REAP, """
         local p = redis.call('RPOP', KEYS[1])
         if not p then return 0 end
         return requeue_or_dead(p, tonumber(ARGV[1]))
     """)
 
     // KEYS[1] = processing list. Graceful shutdown: everything goes back, no attempt counted.
-    val DRAIN = script("""
+    val DRAIN = script(RedisMetrics.Script.DRAIN, """
         local n, now = 0, now_ms()
         while true do
           local p = redis.call('RPOP', KEYS[1])
@@ -137,7 +139,7 @@ internal object FrontierScripts {
     // ARGV = expectedTail, host, url (host '' = malformed). Compare-and-move for the legacy migration: Lua cannot
     // normalise URLs, so Kotlin normalises the tail it read and this pops it only if it is still the tail.
     // 0 = the tail changed (another migrator got there first), 1 = moved, 2 = dead-lettered.
-    val MIGRATE_ONE = script("""
+    val MIGRATE_ONE = script(RedisMetrics.Script.MIGRATE, """
         if redis.call('LINDEX', LEGACY, -1) ~= ARGV[1] then return 0 end
         redis.call('RPOP', LEGACY)
         if ARGV[2] == '' then
