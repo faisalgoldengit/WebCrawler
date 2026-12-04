@@ -74,6 +74,29 @@ Env vars: `API_HOST` (0.0.0.0), `API_PORT` (8080), `DB_POOL_SIZE` (10), plus the
 
 Every error is JSON: `{"error":"validation_failed","message":"...","details":["..."]}`.
 
+## About the crawler
+
+If you found `FaisalCrawler` in your server logs, this section is for you.
+
+**What it crawls.** It starts from a short list of seed URLs and follows links only within those seed hosts. It fetches HTML pages, plus `robots.txt` once per host. It does not submit forms, run JavaScript, or try to get past logins.
+
+**How it behaves.**
+* It obeys `robots.txt`. It uses the group that names `FaisalCrawler` (case-insensitive), or the `*` group when none does.
+* It honours `Crawl-delay`. Between two requests to the same host it waits at least 500 ms, or longer if your `Crawl-delay` asks for more.
+* It sends one request per host at a time, never several in parallel.
+* Every request carries the User-Agent `FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler#about-the-crawler)`.
+
+**How to block it.** Add this to your `robots.txt`:
+
+```
+User-agent: FaisalCrawler
+Disallow: /
+```
+
+The crawler re-reads `robots.txt` at least once a day, so a change takes effect within 24 hours.
+
+**Contact:** CONTACT_EMAIL_HERE
+
 ## Configuration (crawler)
 
 All settings are environment variables, validated at startup (a bad value stops the process with a clear message).
@@ -92,7 +115,7 @@ All settings are environment variables, validated at startup (a bad value stops 
 | `REAPER_INTERVAL_MS` | 30000 | How often each instance looks for dead instances' URLs |
 | `MAX_ATTEMPTS` | 3 | Recoveries before a URL goes to `crawler:dead` |
 | `INSTANCE_ID` | `<hostname>-<pid>-<random>` | Owner of this instance's processing lists |
-| `USER_AGENT` | `FaisalCrawler/1.0 (+...)` | Sent on every request; its product token (`FaisalCrawler`) is matched against robots.txt groups |
+| `USER_AGENT` | `FaisalCrawler/1.0 (+https://github.com/faisalgoldengit/WebCrawler#about-the-crawler)` | Sent on every request; must look like `Name/version (+http...)`. Its product token (`FaisalCrawler`) is matched against robots.txt groups |
 | `METRICS_PORT` | 8081 | Prometheus `/metrics` |
 
 ## Architecture Overview
