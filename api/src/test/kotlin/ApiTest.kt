@@ -7,6 +7,7 @@ import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
@@ -145,12 +146,25 @@ class ApiTest {
 
     @Test
     fun `stats returns the repository numbers`() {
-        val stats = StatsResponse(pagesIndexed = 42, queueLength = 7, visitedUrls = 100)
+        val stats = StatsResponse(
+            pagesIndexed = 42, queueLength = 7, visitedUrls = 100, frontierSize = 7, hostsTracked = 3, hostsHeld = 1,
+            claimed = 50, deadLettered = 2, inflight = 1, liveInstances = 2,
+            topHosts = listOf(HostQueueResponse("a.test", 5), HostQueueResponse("b.test", 2)), topHostsTruncated = false,
+        )
         apiTest(stats = FakeStatsRepository(stats)) { client ->
             val response = client.get("/api/v1/stats")
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals(stats, response.body())
         }
+    }
+
+    @Test
+    fun `stats json keeps the old fields and has the frontier ones`() = apiTest { client ->
+        val json = client.get("/api/v1/stats").bodyAsText()
+        listOf(
+            "pagesIndexed", "queueLength", "visitedUrls", "frontierSize", "hostsTracked", "hostsHeld", "claimed",
+            "deadLettered", "inflight", "liveInstances", "topHosts", "topHostsTruncated",
+        ).forEach { assertTrue("\"$it\"" in json, "missing $it in $json") }
     }
 
     // ---------- /api/v1/seeds ----------

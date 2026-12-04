@@ -253,6 +253,68 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
         }
     }
 
+    // ---- Stats (GET /api/v1/stats). Not O(1) like the gauges below: SCANs and per-host reads, on request only. ----
+
+    suspend fun frontierSnapshot(): FrontierSnapshot = withContext(Dispatchers.IO) {
+        pool.resource.use { jedis ->
+            jedis.pipelined().use { pipe ->
+                val size = pipe.get(RedisKeys.FRONTIER_SIZE)
+                val visited = pipe.scard(RedisKeys.VISITED)
+                val tracked = pipe.zcard(RedisKeys.DOMAINS_READY)
+                val held = pipe.hlen(RedisKeys.DOMAINS_HOLDER)
+                val claimed = pipe.get(RedisKeys.CLAIMED)
+                val dead = pipe.llen(RedisKeys.DEAD)
+                pipe.sync()
+                FrontierSnapshot(
+                    frontierSize = size.get()?.toLong() ?: 0L,
+                    visitedUrls = visited.get(),
+                    hostsTracked = tracked.get(),
+                    hostsHeld = held.get(),
+                    claimed = claimed.get()?.toLong() ?: 0L,
+                    deadLettered = dead.get(),
+                )
+            }
+        }
+    }
+
+    // URLs in every instance's processing lists: one SCAN pass, then one pipelined LLEN round trip.
+    suspend fun inflightTotal(): Long {
+        val keys = scanProcessingKeys()
+        return if (keys.isEmpty()) 0L else withContext(Dispatchers.IO) { processingLength(keys) }
+    }
+
+    // Instances with a live heartbeat (SCAN instance:*:alive).
+    suspend fun liveInstances(): Int = withContext(Dispatchers.IO) {
+        pool.resource.use { jedis -> scanCount(jedis, RedisKeys.alive("*")) }
+    }
+
+    // The `limit` hosts with the most queued URLs: ZRANGE of the tracked hosts, then one pipelined LLEN per host.
+    // Above maxHosts tracked hosts that would be too many reads per request, so it reports truncated instead.
+    suspend fun topHosts(limit: Int = 10, maxHosts: Long = 1_000): TopHosts = withContext(Dispatchers.IO) {
+        pool.resource.use { jedis ->
+            if (jedis.zcard(RedisKeys.DOMAINS_READY) > maxHosts) return@use TopHosts(emptyList(), truncated = true)
+            val hosts = jedis.zrange(RedisKeys.DOMAINS_READY, 0, -1)
+            val queued = jedis.pipelined().use { pipe ->
+                val lengths = hosts.map { it to pipe.llen(RedisKeys.frontier(it)) }
+                pipe.sync()
+                lengths.map { (host, len) -> HostQueue(host, len.get()) }
+            }
+            TopHosts(queued.filter { it.queued > 0 }.sortedByDescending { it.queued }.take(limit), truncated = false)
+        }
+    }
+
+    private fun scanCount(jedis: Jedis, pattern: String): Int {
+        val params = ScanParams().match(pattern).count(100)
+        val keys = mutableSetOf<String>()
+        var cursor = ScanParams.SCAN_POINTER_START
+        do {
+            val page = jedis.scan(cursor, params)
+            keys += page.result
+            cursor = page.cursor
+        } while (cursor != ScanParams.SCAN_POINTER_START)
+        return keys.size                      // SCAN may return a key twice; the set dedups
+    }
+
     // ---- Gauges (called synchronously by Micrometer) ----
 
     // Sum of LLEN over the given processing lists, in one round trip.

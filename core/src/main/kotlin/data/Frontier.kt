@@ -30,5 +30,19 @@ data class MigrationResult(val moved: Int, val dead: Int)
 // What happened to a URL that was moved out of a processing list after a failure or crash.
 enum class RequeueResult { REQUEUED, DEAD_LETTERED, NOT_FOUND }
 
+// Crawl progress counters for GET /api/v1/stats, read in one round trip.
+data class FrontierSnapshot(
+    val frontierSize: Long,     // crawler:frontier:size
+    val visitedUrls: Long,      // SCARD visited:urls
+    val hostsTracked: Long,     // ZCARD crawler:domains:ready
+    val hostsHeld: Long,        // HLEN crawler:domains:holder
+    val claimed: Long,          // crawler:claimed
+    val deadLettered: Long,     // LLEN crawler:dead
+)
+
+// Hosts with the most queued URLs. truncated = too many hosts tracked to look at each one, so hosts is empty.
+data class TopHosts(val hosts: List<HostQueue>, val truncated: Boolean)
+data class HostQueue(val host: String, val queued: Long)
+
 // robots.txt policy as cached in Redis (null policy = the last fetch failed), with the cache entry's remaining TTL.
 data class CachedRobots(val policy: RobotPolicy?, val ttlMs: Long)
