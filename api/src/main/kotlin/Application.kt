@@ -7,7 +7,8 @@ import io.ktor.server.netty.Netty
 import io.micrometer.prometheusmetrics.PrometheusConfig
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import org.example.api.metrics.SearchMetrics
-import org.example.api.metrics.TimedSearchRepository
+import org.example.api.metrics.ApiMetrics
+import org.example.api.metrics.MeasuredSearchRepository
 import org.example.api.search.PostgresSearchRepository
 import org.example.api.search.SearchRepository
 import org.example.api.seeds.RedisSeedQueue
@@ -45,7 +46,7 @@ fun main() {
 
     embeddedServer(Netty, port = config.port, host = config.host) {
         apiModule(
-            searchRepository = TimedSearchRepository(PostgresSearchRepository(dataSource), searchMetrics),
+            searchRepository = MeasuredSearchRepository(PostgresSearchRepository(dataSource, searchMetrics), searchMetrics),
             statsRepository = CrawlerStatsRepository(dataSource, redis),
             seedQueue = RedisSeedQueue(redis),
             meterRegistry=meterRegistry
@@ -72,11 +73,12 @@ fun Application.apiModule(
     seedQueue: SeedQueue,
     meterRegistry: PrometheusMeterRegistry= PrometheusMeterRegistry(PrometheusConfig.DEFAULT),
 ) {
+    val apiMetrics = ApiMetrics(meterRegistry)
     configureMonitoring(meterRegistry)
     configureSerialization()
     configureLogging()
     configureValidation()
-    configureStatusPages()
-    configureRouting(searchRepository, statsRepository, seedQueue,meterRegistry)
+    configureStatusPages(apiMetrics)
+    configureRouting(searchRepository, statsRepository, seedQueue, meterRegistry, apiMetrics)
 
 }

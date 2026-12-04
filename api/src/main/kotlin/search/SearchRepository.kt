@@ -3,6 +3,7 @@ package org.example.api.search
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.example.api.SearchHit
+import org.example.api.metrics.SearchMetrics
 import javax.sql.DataSource
 
 /**
@@ -24,8 +25,12 @@ data class SearchPage(val total: Long, val hits: List<SearchHit>)
  *
  * @param dataSource the shared HikariCP pool from DatabaseFactory. We borrow one connection per
  *   request and give it back (`use {}`) as soon as the query is done.
+ * @param metrics times the count and the hits query separately (search.db.count / search.db.hits).
  */
-class PostgresSearchRepository(private val dataSource: DataSource) : SearchRepository {
+class PostgresSearchRepository(
+    private val dataSource: DataSource,
+    private val metrics: SearchMetrics? = null,
+) : SearchRepository {
 
     override suspend fun search(query: String, limit: Int, offset: Int): SearchPage =
         // JDBC calls block the thread until Postgres answers. Running them on Dispatchers.IO keeps
@@ -33,8 +38,8 @@ class PostgresSearchRepository(private val dataSource: DataSource) : SearchRepos
         withContext(Dispatchers.IO) {
             dataSource.connection.use { conn ->
                 SearchPage(
-                    total = countMatches(conn, query),
-                    hits = findHits(conn, query, limit, offset),
+                    total = metrics?.timeCount(query) { countMatches(conn, query) } ?: countMatches(conn, query),
+                    hits = metrics?.timeHits(query) { findHits(conn, query, limit, offset) } ?: findHits(conn, query, limit, offset),
                 )
             }
         }

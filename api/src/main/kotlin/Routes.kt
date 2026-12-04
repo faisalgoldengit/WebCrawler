@@ -13,6 +13,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
+import org.example.api.metrics.ApiMetrics
 import org.example.api.search.SearchRepository
 import org.example.api.seeds.SeedQueue
 import org.example.data.normalizeUrl
@@ -31,6 +32,7 @@ fun Application.configureRouting(
     statsRepository: StatsRepository,
     seedQueue: SeedQueue,
     meterRegistry: PrometheusMeterRegistry,
+    apiMetrics: ApiMetrics,
 ) {
     routing {
         // Liveness check for load balancers / Docker. Deliberately touches no database, so it
@@ -61,7 +63,7 @@ fun Application.configureRouting(
 
             // GET /api/v1/stats
             get("/stats") {
-                call.respond(statsRepository.stats())
+                call.respond(apiMetrics.timeStats { statsRepository.stats() })
             }
 
             // POST /api/v1/seeds  {"urls": ["https://..."]}
@@ -72,6 +74,7 @@ fun Application.configureRouting(
                 // Safe to use !!: validation already rejected every URL that normalises to null.
                 val urls = request.urls.map { normalizeUrl(it)!!.url }
                 val result = seedQueue.enqueue(urls)
+                apiMetrics.recordSeeds(result)
                 // 202 Accepted = "queued for processing", not "done": the crawler fetches them later.
                 call.respond(HttpStatusCode.Accepted, result)
             }

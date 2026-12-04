@@ -1,6 +1,8 @@
 package org.example.api.search
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.test.runTest
+import org.example.api.metrics.SearchMetrics
 import org.example.data.db.DatabaseFactory
 import org.example.data.repository.PageRepository
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -31,7 +33,8 @@ class PostgresSearchRepositoryTest {
         }
     }
 
-    private val repo by lazy { PostgresSearchRepository(DatabaseFactory.dataSource) }
+    private val registry = SimpleMeterRegistry()
+    private val repo by lazy { PostgresSearchRepository(DatabaseFactory.dataSource, SearchMetrics(registry)) }
 
     @BeforeTest
     fun seedPages() = runTest {
@@ -49,6 +52,17 @@ class PostgresSearchRepositoryTest {
         assertEquals(listOf("https://a.com/love", "https://a.com/life"), page.hits.map { it.url })  // title match ranks higher
         assertTrue(page.hits[0].rank >= page.hits[1].rank)
         assertTrue("<b>" in page.hits[0].snippet)
+    }
+
+    @Test
+    fun `count and hits queries are timed separately, tagged by number of terms`() = runTest {
+        repo.search("love", limit = 10, offset = 0)
+        repo.search("love life", limit = 10, offset = 0)
+
+        assertEquals(1, registry.timer("search.db.count", "terms", "1").count())
+        assertEquals(1, registry.timer("search.db.hits", "terms", "1").count())
+        assertEquals(1, registry.timer("search.db.count", "terms", "2").count())
+        assertEquals(1, registry.timer("search.db.hits", "terms", "2").count())
     }
 
     @Test

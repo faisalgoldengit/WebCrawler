@@ -3,6 +3,7 @@ package org.example.api
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.application.log
 import io.ktor.server.metrics.micrometer.MicrometerMetrics
@@ -20,6 +21,7 @@ import io.ktor.server.response.respond
 import io.micrometer.core.instrument.distribution.DistributionStatisticConfig
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import kotlinx.serialization.json.Json
+import org.example.api.metrics.ApiMetrics
 import org.example.data.normalizeUrl
 import org.slf4j.event.Level
 import java.time.Duration
@@ -85,36 +87,44 @@ fun Application.configureValidation() {
  * Turns exceptions and bare error statuses into a consistent JSON [ErrorResponse], so clients
  * never get an HTML error page or an empty body. Ktor picks the most specific matching handler.
  */
-fun Application.configureStatusPages() {
+fun Application.configureStatusPages(metrics: ApiMetrics) {
+    // Every error answer goes through here, so the api.errors{code} tag and the body's `error` always agree.
+    suspend fun ApplicationCall.respondError(
+        status: HttpStatusCode, code: ApiMetrics.ErrorCode, message: String, details: List<String> = emptyList(),
+    ) {
+        metrics.recordError(code)
+        respond(status, ErrorResponse(code.code, message, details))
+    }
+
     install(StatusPages) {
         // A body failed the checks in configureValidation().
         exception<RequestValidationException> { call, cause ->
-            call.respond(HttpStatusCode.BadRequest, ErrorResponse("validation_failed", "Request body is invalid", cause.reasons))
+            call.respondError(HttpStatusCode.BadRequest, ApiMetrics.ErrorCode.VALIDATION_FAILED, "Request body is invalid", cause.reasons)
         }
         // A query parameter was missing or malformed (thrown by our routes).
         exception<InvalidParameterException> { call, cause ->
-            call.respond(HttpStatusCode.BadRequest, ErrorResponse("invalid_parameter", "Invalid query parameter", cause.details))
+            call.respondError(HttpStatusCode.BadRequest, ApiMetrics.ErrorCode.INVALID_PARAMETER, "Invalid query parameter", cause.details)
         }
         // Body wasn't valid JSON / didn't match the expected shape (thrown by call.receive()).
         exception<BadRequestException> { call, _ ->
-            call.respond(HttpStatusCode.BadRequest, ErrorResponse("bad_request", "Malformed request body"))
+            call.respondError(HttpStatusCode.BadRequest, ApiMetrics.ErrorCode.BAD_REQUEST, "Malformed request body")
         }
         // Body sent with a Content-Type we can't read (e.g. text/plain instead of application/json).
         exception<UnsupportedMediaTypeException> { call, _ ->
-            call.respond(HttpStatusCode.UnsupportedMediaType, ErrorResponse("unsupported_media_type", "Send the body as application/json"))
+            call.respondError(HttpStatusCode.UnsupportedMediaType, ApiMetrics.ErrorCode.UNSUPPORTED_MEDIA_TYPE, "Send the body as application/json")
         }
         // Anything else is a bug or an outage (DB/Redis down). Log the details for us, but don't
         // leak stack traces or SQL errors to the client.
         exception<Throwable> { call, cause ->
             call.application.log.error("Unhandled error on ${call.request.httpMethod.value} ${call.request.path()}", cause)
-            call.respond(HttpStatusCode.InternalServerError, ErrorResponse("internal_error", "Something went wrong"))
+            call.respondError(HttpStatusCode.InternalServerError, ApiMetrics.ErrorCode.INTERNAL_ERROR, "Something went wrong")
         }
         // No route matched the path / method: answer in JSON instead of an empty 404/405.
         status(HttpStatusCode.NotFound) { call, status ->
-            call.respond(status, ErrorResponse("not_found", "No such endpoint: ${call.request.path()}"))
+            call.respondError(status, ApiMetrics.ErrorCode.NOT_FOUND, "No such endpoint: ${call.request.path()}")
         }
         status(HttpStatusCode.MethodNotAllowed) { call, status ->
-            call.respond(status, ErrorResponse("method_not_allowed", "${call.request.httpMethod.value} is not allowed on ${call.request.path()}"))
+            call.respondError(status, ApiMetrics.ErrorCode.METHOD_NOT_ALLOWED, "${call.request.httpMethod.value} is not allowed on ${call.request.path()}")
         }
     }
 }

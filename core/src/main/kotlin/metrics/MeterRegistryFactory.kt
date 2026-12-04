@@ -13,7 +13,7 @@ import io.micrometer.prometheusmetrics.PrometheusConfig
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import java.time.Duration
 
-private val HISTOGRAM_PREFIXES = listOf("search.","crawler.")
+private val HISTOGRAM_PREFIXES = listOf("search.","crawler.","api.")
 // Third-party timers we also want as _bucket series (Hikari's connection acquire time).
 private val EXTRA_TIMER_PREFIXES = listOf("hikaricp.")
 
