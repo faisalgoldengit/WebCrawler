@@ -11,7 +11,6 @@ dependencies {
 
     implementation(libs.ktor.client.core)
     implementation(libs.ktor.client.cio)
-    implementation(libs.okhttp)          // only used for HttpUrl-based URL normalisation
     implementation(libs.jsoup)
     runtimeOnly(libs.slf4j.simple)       // logger backend for Flyway/Hikari/Jedis/Ktor
 

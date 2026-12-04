@@ -27,6 +27,7 @@ dependencies {
     testImplementation(libs.ktor.client.content.negotiation)     // lets the test client send/parse JSON
     testImplementation(libs.testcontainers.postgresql)           // real Postgres for the SQL test
     testImplementation(libs.testcontainers.junit)
+    testImplementation(libs.jedis)                               // raw Redis access in RedisSeedQueueTest
 }
 
 application {

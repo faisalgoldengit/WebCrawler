@@ -20,7 +20,7 @@ import io.ktor.server.response.respond
 import io.micrometer.core.instrument.distribution.DistributionStatisticConfig
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import kotlinx.serialization.json.Json
-import org.example.api.seeds.normalizeSeedUrl
+import org.example.data.normalizeUrl
 import org.slf4j.event.Level
 import java.time.Duration
 
@@ -72,7 +72,7 @@ fun Application.configureValidation() {
                 request.urls.forEachIndexed { i, url ->
                     when {
                         url.length > MAX_URL_LENGTH -> add("urls[$i] is longer than $MAX_URL_LENGTH characters")
-                        normalizeSeedUrl(url) == null -> add("urls[$i] is not an absolute http(s) URL: ${url.take(100)}")
+                        normalizeUrl(url) == null -> add("urls[$i] is not an absolute http(s) URL: ${url.take(100)}")
                     }
                 }
             }

@@ -15,7 +15,7 @@ import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import org.example.api.search.SearchRepository
 import org.example.api.seeds.SeedQueue
-import org.example.api.seeds.normalizeSeedUrl
+import org.example.data.normalizeUrl
 import org.example.api.stats.StatsRepository
 
 const val DEFAULT_LIMIT = 10
@@ -70,7 +70,7 @@ fun Application.configureRouting(
                 // configureValidation(); if either fails, StatusPages sends a 400 for us.
                 val request = call.receive<SeedRequest>()
                 // Safe to use !!: validation already rejected every URL that normalises to null.
-                val urls = request.urls.map { normalizeSeedUrl(it)!! }
+                val urls = request.urls.map { normalizeUrl(it)!!.url }
                 val result = seedQueue.enqueue(urls)
                 // 202 Accepted = "queued for processing", not "done": the crawler fetches them later.
                 call.respond(HttpStatusCode.Accepted, result)

@@ -9,24 +9,40 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.network.sockets.SocketTimeoutException
 import kotlinx.coroutines.*
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.example.crawler.metrics.CrawlerMetrics
 import org.example.crawler.metrics.FetchOutcome
+import org.example.data.Claim
+import org.example.data.MigrationResult
 import org.example.data.RedisClient
 import org.example.data.RedisKeys
 import org.example.data.RequeueResult
 import org.example.data.db.DatabaseFactory
+import org.example.data.normalizeUrl
 import org.example.data.repository.PageRepository
 import org.example.metrics.createMeterRegistry
 import org.example.metrics.startMetricsServer
 import org.jsoup.Jsoup
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 
 
 private val log = org.slf4j.LoggerFactory.getLogger("Crawler")   // you already have slf4j-simple
 
+// How a URL moves (all state in Redis, shared by every instance):
+//   ENQUEUE (seed/link) -> crawler:frontier:<host>, host in crawler:domains:ready
+//   CLAIM   -> URL into this worker's processing list, host held until its hold expires or RELEASE
+//   RELEASE -> right after the network part; host claimable again after its crawl delay
+//   ACK     -> URL leaves the processing list once the page is fully handled
+//
+// Accepted trade-offs:
+//   - At-least-once: a URL can be crawled twice after a crash or a missed heartbeat; saves are upserts on url.
+//   - The client follows redirects, so a redirect to another host is fetched inside the original host's slot,
+//     outside the target host's politeness.
+//   - Politeness is per host name, not per IP or registered domain (www.x.com and x.com are separate hosts).
+//   - robots.txt and the first page of a host are fetched back to back in the same slot.
+//   - The visited set and the frontier lists grow without bound for now.
 
 fun main() = runBlocking {
     java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kolkata"))
@@ -37,17 +53,20 @@ fun main() = runBlocking {
         install(HttpTimeout) {
             connectTimeoutMillis = 5_000    // connecting to the server
             socketTimeoutMillis  = 10_000   // max silence between two data packets
-            requestTimeoutMillis = 15_000
+            requestTimeoutMillis = config.requestTimeoutMs
         }
+        install(UserAgent) { agent = config.userAgent }   // robots.txt and pages alike
     }
-    // Every worker holds a pooled connection while blocked in BLMOVE; leave headroom for acks and the heartbeat.
+    // Leave connection headroom above the worker count for acks, the heartbeat and the reaper.
     val redisClient = RedisClient(config.redisHost, config.redisPort, maxTotal = config.workers + 8)
-    val robotService = RobotsTxtService(redisClient, client)
+    val robotService = RobotsTxtService(redisClient, client, config.userAgent)
     val meterRegistry = createMeterRegistry("webcrawler-crawler")
     val processingKeys = (0 until config.workers).map { RedisKeys.processing(workerId(config.instanceId, it)) }
     val metrics = CrawlerMetrics(
         meterRegistry,
-        queueSize = { redisClient.queueLength(RedisKeys.QUEUE) },
+        frontierSize = { redisClient.frontierSize() },
+        domainsTracked = { redisClient.domainsTracked() },
+        domainsHeld = { redisClient.domainsHeld() },
         inflight = { redisClient.processingLength(processingKeys) },
     )
 
@@ -57,6 +76,16 @@ fun main() = runBlocking {
 
     // First heartbeat before any worker takes a URL, so no reaper can mistake this instance for a dead one.
     redisClient.heartbeat(config.instanceId, config.heartbeatTtlMs)
+
+    // URLs left in the pre-frontier shared queue go to their host frontiers (their hosts join the scope).
+    val migrated = redisClient.migrateLegacyQueue()
+    if (migrated != MigrationResult(0, 0)) {
+        log.info("Moved ${migrated.moved} URLs from ${RedisKeys.LEGACY_QUEUE} into host frontiers (${migrated.dead} malformed, dead-lettered)")
+        metrics.recordDeadLettered(migrated.dead)
+    }
+    val seeded = redisClient.seed(config.seedUrls)
+    log.info("Seeds ${config.seedUrls.map { it.url }}: ${seeded.new} new, ${seeded.duplicate} already seen")
+
     val heartbeatJob = launch(Dispatchers.IO) {
         runHeartbeat(redisClient, config.instanceId, config.heartbeatTtlMs, config.heartbeatIntervalMs)
     }
@@ -65,8 +94,14 @@ fun main() = runBlocking {
     }
     log.info("Crawler instance ${config.instanceId} started")
 
+    val ctx = CrawlContext(
+        redisClient, robotService, HttpPageFetcher(client, metrics),
+        savePage = { url, title, content -> PageRepository.save(url, title, content) },
+        metrics, config.minCrawlDelayMs, config.maxCrawlDelayMs,
+    )
+    val settings = WorkerSettings(config.maxPages, config.maxAttempts, config.domainHoldMs, config.claimMaxWaitMs, config.idleExitMs)
     val running = java.util.concurrent.atomic.AtomicBoolean(true)
-    val crawlJob = launch { LocalCrawler(config, client, redisClient, robotService, running, metrics) }
+    val crawlJob = launch { LocalCrawler(config, redisClient, running, settings, ctx, metrics) }
 
     Runtime.getRuntime().addShutdownHook(Thread {
         log.info("Shutdown requested, finishing in-flight pages...")
@@ -77,13 +112,14 @@ fun main() = runBlocking {
             heartbeatJob.cancelAndJoin()
             reaperJob.cancelAndJoin()
 
-            // Every worker has stopped, so nothing can take or ack a URL any more. Give back what cancelled
+            // Every worker has stopped, so nothing can claim or ack a URL any more. Give back what cancelled
             // workers still held now instead of waiting for another instance's reaper, without counting an
-            // attempt (shutdown is not the URL's fault). Heartbeat goes last so no reaper races the drain.
-            // If this hook is killed midway, the heartbeat expires and the reapers recover the rest.
+            // attempt (shutdown is not the URL's fault). Their hosts were already released in processUrl's finally.
+            // Heartbeat goes last so no reaper races the drain. If this hook is killed midway, the heartbeat
+            // expires and the reapers recover the rest.
             try {
-                val returned = processingKeys.sumOf { redisClient.drainProcessing(RedisKeys.QUEUE, it) }
-                if (returned > 0) log.info("Returned $returned in-flight URLs to the queue")
+                val returned = processingKeys.sumOf { redisClient.drainProcessing(it) }
+                if (returned > 0) log.info("Returned $returned in-flight URLs to their frontiers")
                 redisClient.clearHeartbeat(config.instanceId)
             } catch (e: Exception) {
                 log.warn("Could not return in-flight URLs; the reaper will recover them", e)
@@ -108,31 +144,19 @@ data class Parsed_pages(val title: String, val urlFinal: String, val content: St
 
 suspend fun LocalCrawler(
     config: Config,
-    client: HttpClient,
     redisClient: RedisClient,
-    robotService: RobotsTxtService,
     running: AtomicBoolean,
+    settings: WorkerSettings,
+    ctx: CrawlContext,
     metrics: CrawlerMetrics
 ) = supervisorScope {
-
-    val queueKey = RedisKeys.QUEUE
-    val start = "https://quotes.toscrape.com/"
-    val startDomain = java.net.URI(start).host
-
-
-    if (redisClient.markVisitedIfNew(start)) {
-        redisClient.pushUrl(queueKey, start)
-    }
     val handler = CoroutineExceptionHandler { _, e -> log.error("worker died", e) }
 
     repeat(config.workers) { n ->
         val workerId = workerId(config.instanceId, n)
-        val processingKey = RedisKeys.processing(workerId)
 
         this.launch(Dispatchers.IO + handler) {
-            runWorker(workerId, redisClient, running, config.maxPages, config.maxAttempts, metrics) { url ->
-                processUrl(startDomain, url, queueKey, processingKey, client, redisClient, robotService, metrics)
-            }
+            runWorker(workerId, redisClient, running, settings, metrics) { claim -> processUrl(claim, workerId, ctx) }
         }
     }
 }
@@ -140,11 +164,17 @@ suspend fun LocalCrawler(
 // The processing list of worker n is RedisKeys.processing(workerId(instanceId, n)).
 fun workerId(instanceId: String, n: Int) = "$instanceId:$n"
 
-// DONE: the URL is finished for good (saved, skipped, disallowed, non-HTML or fetch failed).
-// REQUEUED: it was put back in the queue (domain rate-limited) and its crash counter must be kept.
-enum class UrlOutcome { DONE, REQUEUED }
+data class WorkerSettings(
+    val maxPages: Int,
+    val maxAttempts: Int,
+    val holdMs: Long,           // how long a claim holds its host if the worker never releases it (crash)
+    val claimMaxWaitMs: Long,   // longest sleep between two claims
+    val idleExitMs: Long,       // stop after this long of continuous EMPTY claims
+)
 
 // One worker owns one processing list and handles one URL at a time, so that list holds at most one URL.
+// CLAIM only hands out URLs of hosts that are ready, so a worker never takes work it may not do: when every
+// host is held or cooling down it sleeps until the earliest one is ready instead of spinning.
 //
 // At-least-once delivery: a URL leaves the processing list only when `process` has returned. A URL can
 // therefore be crawled twice (process killed after saving but before the ack, cancellation landing between
@@ -154,131 +184,183 @@ suspend fun runWorker(
     workerId: String,
     redisClient: RedisClient,
     running: AtomicBoolean,
-    maxPages: Int,
-    maxAttempts: Int,
+    settings: WorkerSettings,
     metrics: CrawlerMetrics,
-    pollTimeoutSec: Int = 10,
-    process: suspend (url: String) -> UrlOutcome,
+    process: suspend (claim: Claim.Url) -> Unit,
 ) {
-    val queueKey = RedisKeys.QUEUE
     val processingKey = RedisKeys.processing(workerId)
 
-    // A URL left over from an earlier process with the same instance id: give it back before taking new work.
-    redisClient.drainProcessing(queueKey, processingKey)
+    // Leftovers mean the previous process with this id crashed (a graceful shutdown drains), so recover them
+    // like the reaper would, counting the attempt: a URL that keeps crashing its process ends up dead-lettered.
+    recoverLeftovers(redisClient, processingKey, settings.maxAttempts, metrics)
 
-    var idle = 0
+    var emptySince: Long? = null
     while (running.get()) {
-        var url: String? = null
+        var claimed: Claim.Url? = null
         try {
-            if (redisClient.VisitedSize() > maxPages) break
-            val taken = redisClient.takeUrl(queueKey, processingKey, pollTimeoutSec)
-            if (taken == null) {
-                if (++idle > 5) break else continue
-            }
-            url = taken
-            idle = 0
-            val outcome = process(taken)
-            // Only reached when processing really finished. NonCancellable so a URL that did finish is
-            // still acked if cancellation arrives right now.
-            withContext(NonCancellable) {
-                redisClient.ackUrl(processingKey, taken, clearAttempts = outcome == UrlOutcome.DONE)
+            val start = System.nanoTime()
+            val claim = redisClient.claim(workerId, processingKey, settings.holdMs, settings.maxPages)
+            metrics.recordClaim(claim, System.nanoTime() - start)
+
+            when (claim) {
+                Claim.Cap -> {
+                    log.info("worker $workerId: page cap of ${settings.maxPages} reached")
+                    break
+                }
+                Claim.Empty -> {
+                    // Nothing anywhere. Other workers may still be discovering links, so only give up after a while.
+                    val since = emptySince ?: System.currentTimeMillis().also { emptySince = it }
+                    if (System.currentTimeMillis() - since >= settings.idleExitMs) break
+                    delay(settings.claimMaxWaitMs + jitterMs())
+                }
+                is Claim.Wait -> {
+                    // Hosts are only held or cooling down: not idle. Sleep until the earliest one is ready.
+                    emptySince = null
+                    delay(claim.ms.coerceIn(20, settings.claimMaxWaitMs) + jitterMs())
+                }
+                is Claim.Url -> {
+                    emptySince = null
+                    claimed = claim
+                    process(claim)
+                    // Only reached when processing really finished. NonCancellable so a URL that did finish is
+                    // still acked if cancellation arrives right now.
+                    withContext(NonCancellable) { redisClient.ackUrl(processingKey, claim.host, claim.url) }
+                }
             }
         } catch (e: CancellationException) {
             // Cancellation is not completion: the URL stays in the processing list and the shutdown
-            // drain (or, if the process dies first, another instance's reaper) puts it back in the queue.
+            // drain (or, if the process dies first, another instance's reaper) puts it back in its frontier.
             throw e
         } catch (e: Exception) {
             log.warn("worker $workerId failed on a URL", e)
             // This instance is alive, so the reaper would never reclaim the URL: give it back now.
-            if (url != null) recoverFailedUrl(redisClient, queueKey, processingKey, url, maxAttempts, metrics)
+            claimed?.let { recoverFailedUrl(redisClient, processingKey, it, settings.maxAttempts, metrics) }
             delay(1000L.milliseconds)
         }
     }
 }
 
+// Spreads the workers' wake-ups so they don't all hit CLAIM at the same instant.
+private fun jitterMs() = Random.nextLong(0, 51)
+
+private suspend fun recoverLeftovers(redisClient: RedisClient, processingKey: String, maxAttempts: Int, metrics: CrawlerMetrics) {
+    var recovered = 0
+    while (true) {
+        when (redisClient.reapOne(processingKey, maxAttempts) ?: break) {
+            RequeueResult.DEAD_LETTERED -> metrics.recordDeadLettered()
+            else -> recovered++
+        }
+    }
+    if (recovered > 0) log.info("Recovered $recovered URLs left in $processingKey by a crashed process")
+}
+
 private suspend fun recoverFailedUrl(
     redisClient: RedisClient,
-    queueKey: String,
     processingKey: String,
-    url: String,
+    claim: Claim.Url,
     maxAttempts: Int,
     metrics: CrawlerMetrics,
 ) {
     try {
-        if (redisClient.retryFailed(queueKey, processingKey, url, maxAttempts) == RequeueResult.DEAD_LETTERED) {
+        if (redisClient.retryFailed(processingKey, claim.host, claim.url, maxAttempts) == RequeueResult.DEAD_LETTERED) {
             metrics.recordDeadLettered()
-            log.warn("$url failed more than $maxAttempts times, moved to ${RedisKeys.DEAD}")
+            log.warn("${claim.url} failed more than $maxAttempts times, moved to ${RedisKeys.DEAD}")
         }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         // Redis unreachable: the URL stays in the processing list until the shutdown drain or the next start.
-        log.error("could not requeue $url after a failure", e)
+        log.error("could not requeue ${claim.url} after a failure", e)
     }
 }
 
+data class FetchedPage(val finalUrl: String, val html: String)
 
-suspend fun processUrl(
-    startDomain: String,
-    url: String,
-    queueKey: String,
-    processingKey: String,
-    client: HttpClient,
-    redisClient: RedisClient,
-    robotService: RobotsTxtService,
-    metrics: CrawlerMetrics
-): UrlOutcome {
-    val domain = java.net.URI(url).host
-    if (domain != startDomain) {
-        return UrlOutcome.DONE
+// The network step, injectable so tests need no network. null = no usable HTML page (non-200, not HTML, error).
+fun interface PageFetcher {
+    suspend fun fetch(url: String): FetchedPage?
+}
+
+class HttpPageFetcher(private val client: HttpClient, private val metrics: CrawlerMetrics) : PageFetcher {
+    override suspend fun fetch(url: String) = fetchPage(url, client, metrics)
+}
+
+class CrawlContext(
+    val redis: RedisClient,
+    val robots: RobotsTxtService,
+    val fetcher: PageFetcher,
+    val savePage: suspend (url: String, title: String, content: String) -> Unit,
+    val metrics: CrawlerMetrics,
+    val minCrawlDelayMs: Long,
+    val maxCrawlDelayMs: Long,
+)
+
+// Handles one claimed URL. Everything that talks to the host (robots.txt, the page) happens while holding the
+// host's slot, and the slot is released right after the network part, before parsing and saving, so the
+// next request to the host can start as soon as its crawl delay has passed. The release is in a finally under
+// NonCancellable, so it runs exactly once per claim on every path: success, failure, disallowed, cancellation.
+suspend fun processUrl(claim: Claim.Url, workerId: String, ctx: CrawlContext) {
+    val slotStart = System.nanoTime()
+    var requestedHost = false            // did this slot send any request to the host?
+    var robotsDelayMs: Long? = null
+
+    val page = try {
+        val policy = ctx.robots.policyFor(claim.url, claim.host) { requestedHost = true }
+        robotsDelayMs = policy?.crawlDelayMs
+        if (!ctx.robots.isAllowed(policy, claim.url)) return
+        requestedHost = true
+        ctx.fetcher.fetch(claim.url)
+    } finally {
+        withContext(NonCancellable) {
+            val delayMs = if (requestedHost) cooldownMs(claim.host, robotsDelayMs, ctx) else 0L
+            releaseSlot(claim.host, workerId, delayMs, slotStart, ctx)
+        }
     }
-    val crawlDelay = robotService.getCrawlDelayMs(domain) ?: 0L //Get crawl delay time
 
-
-    if (!redisClient.isDomainAvailable(domain, crawlDelay)) {
-        // Back to the queue and out of the processing list in one transaction: never in neither list.
-        redisClient.requeueRateLimited(queueKey, processingKey, url)
-        return UrlOutcome.REQUEUED
-    }
-    val parsedpage = Parser(url, client, metrics) ?: return UrlOutcome.DONE
-    if (parsedpage.urlFinal != url) redisClient.markVisitedIfNew(parsedpage.urlFinal)
+    val parsed = page?.let { parseHtml(it, claim.url) } ?: return
+    // Redirects are followed: remember the final URL so a link to it isn't crawled again.
+    if (parsed.urlFinal != claim.url) normalizeUrl(parsed.urlFinal)?.let { ctx.redis.markVisitedIfNew(it.url) }
 
     try {
-        metrics.timeIndex { PageRepository.save(url, parsedpage.title, parsedpage.content) }
+        ctx.metrics.timeIndex { ctx.savePage(claim.url, parsed.title, parsed.content) }
     }
     catch (e: CancellationException){
         throw e
     }
     catch (e: Exception) {
-        println("Database error")
+        log.error("Could not save ${claim.url}", e)
+        ctx.metrics.recordIndexError()
     }
 
-    parsedpage.links.forEach {
-        // Skip mailto:, javascript:, malformed hrefs etc. instead of crashing the whole crawler
-        val host = try {
-            java.net.URI(it).takeIf { u -> u.scheme == "http" || u.scheme == "https" }?.host
-        } catch (e: Exception) {
-            null
-        }
-        if (host == startDomain && robotService.isAllowed(it)) {
-            val newUrl = normalizeUrl(it)
-            if (newUrl != null && redisClient.markVisitedIfNew(newUrl)) {
-                redisClient.pushUrl(queueKey, newUrl)
-                println(newUrl)
-            }
-        }
-    }
-    return UrlOutcome.DONE
+    // Normalise every link (skips mailto:, javascript:, malformed hrefs) and hand them all to ENQUEUE at once:
+    // it checks scope and visited atomically. No robots check here; that happens inside each host's slot.
+    val links = parsed.links.mapNotNull { normalizeUrl(it) }.distinctBy { it.url }
+    if (links.isNotEmpty()) ctx.metrics.recordEnqueue(ctx.redis.enqueue(links))
 }
 
+// robots.txt Crawl-delay if it set one, else our minimum; always within [min, max].
+private fun cooldownMs(host: String, robotsDelayMs: Long?, ctx: CrawlContext): Long {
+    val wanted = robotsDelayMs ?: ctx.minCrawlDelayMs
+    if (wanted > ctx.maxCrawlDelayMs) {
+        log.info("$host asks for a crawl delay of $wanted ms; capped at ${ctx.maxCrawlDelayMs} ms")
+    }
+    return wanted.coerceIn(ctx.minCrawlDelayMs, ctx.maxCrawlDelayMs)
+}
 
-
-private data class FetchedPage(val finalUrl: String, val html: String)
+private suspend fun releaseSlot(host: String, workerId: String, delayMs: Long, slotStartNanos: Long, ctx: CrawlContext) {
+    ctx.metrics.recordSlot(System.nanoTime() - slotStartNanos)
+    if (!ctx.redis.release(host, workerId, delayMs)) {
+        // Our hold expired during the slot and someone else may own the host now: their cooldown stands.
+        log.warn("worker $workerId: hold on $host expired before release")
+    }
+}
 
 suspend fun Parser(url: String, client: HttpClient, metrics: CrawlerMetrics): Parsed_pages? {
     val fetched = fetchPage(url, client, metrics) ?: return null      // network step, records its own metric
+    return parseHtml(fetched, url)
+}
 
-    //Parsing
+private suspend fun parseHtml(fetched: FetchedPage, url: String): Parsed_pages? {
     return try {
         withContext(Dispatchers.Default) {
             val doc = Jsoup.parse(fetched.html, fetched.finalUrl)
@@ -330,13 +412,4 @@ private suspend fun fetchPage(url: String, client: HttpClient, metrics: CrawlerM
         metrics.recordFetch(outcome, System.nanoTime() - start)
         null
     }
-}
-
-fun normalizeUrl(url: String): String? {
-    return url.trim()
-        .toHttpUrlOrNull()
-        ?.newBuilder()
-        ?.fragment(null)
-        ?.build()
-        ?.toString()
 }

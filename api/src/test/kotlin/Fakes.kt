@@ -29,7 +29,7 @@ class FakeStatsRepository(private val stats: StatsResponse = StatsResponse(0, 0,
     override suspend fun stats() = stats
 }
 
-/** Behaves like RedisSeedQueue: a URL seen before goes to alreadySeen instead of the queue. */
+/** Behaves like RedisSeedQueue: a URL seen before goes to alreadySeen instead of its frontier. */
 class FakeSeedQueue(alreadyVisited: Set<String> = emptySet()) : SeedQueue {
     private val visited = alreadyVisited.toMutableSet()
     val queued = mutableListOf<String>()

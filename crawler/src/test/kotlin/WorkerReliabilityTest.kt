@@ -1,11 +1,8 @@
 package org.example
 
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.mock.MockEngine
-import io.ktor.client.engine.mock.respond
-import io.ktor.http.HttpStatusCode
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -14,6 +11,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.example.data.Claim
 import org.example.data.RedisClient
 import org.example.data.RedisKeys
 import org.junit.jupiter.api.AfterAll
@@ -29,6 +27,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+// Worker loop: claim -> process -> ack, and what happens to the URL on cancellation, failure and restart.
 @Testcontainers
 class WorkerReliabilityTest {
 
@@ -53,11 +52,13 @@ class WorkerReliabilityTest {
     }
 
     private val workerId = "test-host-1:0"
-    private val queue = RedisKeys.QUEUE
     private val processing = RedisKeys.processing(workerId)
     private val running = AtomicBoolean(true)
     private val registry = SimpleMeterRegistry()
     private val metrics = testMetrics(registry)
+
+    // holdMs = 0: the fake `process` lambdas never RELEASE, so let the host be claimable again at once.
+    private val settings = WorkerSettings(maxPages = 1_000, maxAttempts = 3, holdMs = 0, claimMaxWaitMs = 50, idleExitMs = 300)
 
     @BeforeTest
     fun flush() {
@@ -65,23 +66,22 @@ class WorkerReliabilityTest {
         running.set(true)
     }
 
-    private fun kotlinx.coroutines.CoroutineScope.startWorker(process: suspend (String) -> UrlOutcome) =
-        launch(Dispatchers.IO) {
-            runWorker(workerId, redis, running, maxPages = 1_000, maxAttempts = 3, metrics = metrics,
-                pollTimeoutSec = 1, process = process)
-        }
+    private fun CoroutineScope.startWorker(
+        settings: WorkerSettings = this@WorkerReliabilityTest.settings,
+        process: suspend (Claim.Url) -> Unit,
+    ) = launch(Dispatchers.IO) { runWorker(workerId, redis, running, settings, metrics, process) }
 
     @Test
-    fun `url being processed is in the worker's processing list, not the queue`() = runBlocking {
+    fun `url being processed is in the worker's processing list, not the frontier`() = runBlocking {
         val entered = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
-        redis.pushUrl(queue, "u")
+        redis.seed(listOf(n("https://a.test/1")))
 
-        val worker = startWorker { entered.complete(Unit); gate.await(); UrlOutcome.DONE }
+        val worker = startWorker { entered.complete(Unit); gate.await() }
         withTimeout(10_000) { entered.await() }
 
-        assertEquals(listOf("u"), raw.lrange(processing, 0, -1))
-        assertEquals(0, raw.llen(queue))
+        assertEquals(listOf(RedisKeys.payload("a.test", "https://a.test/1")), raw.lrange(processing, 0, -1))
+        assertEquals(0, raw.llen(RedisKeys.frontier("a.test")))
 
         gate.complete(Unit)
         running.set(false)
@@ -90,122 +90,106 @@ class WorkerReliabilityTest {
 
     @Test
     fun `normal completion empties the processing list and clears attempts`() = runBlocking {
-        raw.hset(RedisKeys.ATTEMPTS, "u", "2")
-        redis.pushUrl(queue, "u")
+        raw.hset(RedisKeys.ATTEMPTS, "https://a.test/1", "2")
+        redis.seed(listOf(n("https://a.test/1")))
 
-        val worker = startWorker { running.set(false); UrlOutcome.DONE }
-        worker.join()
+        startWorker { running.set(false) }.join()
 
         assertEquals(0, raw.llen(processing))
-        assertEquals(0, raw.llen(queue))
-        assertNull(raw.hget(RedisKeys.ATTEMPTS, "u"))
+        assertEquals(0, raw.llen(RedisKeys.frontier("a.test")))
+        assertNull(raw.hget(RedisKeys.ATTEMPTS, "https://a.test/1"))
     }
 
     @Test
-    fun `rate-limited url is back in the queue and not in the processing list`() = runBlocking {
-        val url = "https://site.test/page"
-        val client = HttpClient(MockEngine { respond("", HttpStatusCode.NotFound) })   // robots.txt: none
-        val robots = RobotsTxtService(redis, client)
-        raw.set("ratelimit:site.test", "1")                // domain is busy -> processUrl must requeue
-        raw.hset(RedisKeys.ATTEMPTS, url, "1")
-        redis.pushUrl(queue, url)
-
-        val worker = startWorker { u ->
-            processUrl("site.test", u, queue, processing, client, redis, robots, metrics).also { running.set(false) }
-        }
-        worker.join()
-
-        assertEquals(listOf(url), raw.lrange(queue, 0, -1))
-        assertEquals(0, raw.llen(processing))
-        assertEquals("1", raw.hget(RedisKeys.ATTEMPTS, url))   // a requeue is not a success: counter kept
-    }
-
-    @Test
-    fun `worker cancelled mid-fetch leaves its url in the processing list, drain requeues it`() = runBlocking {
-        val url = "https://site.test/slow"
+    fun `worker cancelled mid-fetch keeps its url, releases the host, and drain requeues the url`() = runBlocking {
         val fetching = CompletableDeferred<Unit>()
-        val client = HttpClient(MockEngine { request ->
-            if (request.url.encodedPath == "/robots.txt") respond("", HttpStatusCode.NotFound)
-            else { fetching.complete(Unit); awaitCancellation() }    // page fetch hangs forever
-        })
-        val robots = RobotsTxtService(redis, client)
-        redis.pushUrl(queue, url)
+        val ctx = testContext(redis, fetcher = { fetching.complete(Unit); awaitCancellation() }, metrics = metrics)
+        redis.seed(listOf(n("https://a.test/slow")))
 
-        val worker = startWorker { u -> processUrl("site.test", u, queue, processing, client, redis, robots, metrics) }
+        val worker = startWorker(settings.copy(holdMs = 60_000)) { claim -> processUrl(claim, workerId, ctx) }
         withTimeout(10_000) { fetching.await() }
         worker.cancelAndJoin()
 
-        // Cancellation is not completion: no ack, the URL is still owned by this worker.
-        assertEquals(listOf(url), raw.lrange(processing, 0, -1))
-        assertEquals(0, raw.llen(queue))
+        // Cancellation is not completion: no ack, the URL is still owned by this worker...
+        assertEquals(listOf(RedisKeys.payload("a.test", "https://a.test/slow")), raw.lrange(processing, 0, -1))
+        // ...but the host slot was released (finally + NonCancellable).
+        assertNull(raw.hget(RedisKeys.DOMAINS_HOLDER, "a.test"))
 
-        // What the shutdown hook does once every worker has stopped.
-        redis.drainProcessing(queue, processing)
+        redis.drainProcessing(processing)                      // what the shutdown hook does
 
-        assertEquals(listOf(url), raw.lrange(queue, 0, -1))
+        assertEquals(listOf("https://a.test/slow"), raw.lrange(RedisKeys.frontier("a.test"), 0, -1))
         assertEquals(0, raw.llen(processing))
-        assertNull(raw.hget(RedisKeys.ATTEMPTS, url))           // shutdown is not the URL's fault
+        assertNull(raw.hget(RedisKeys.ATTEMPTS, "https://a.test/slow"))   // shutdown is not the URL's fault
     }
 
     @Test
-    fun `unexpected exception moves the url back to the queue and counts the attempt`() = runBlocking {
-        redis.pushUrl(queue, "u")
+    fun `unexpected exception puts the url back in its frontier and counts the attempt`() = runBlocking {
+        redis.seed(listOf(n("https://a.test/1")))
 
-        val worker = startWorker { running.set(false); error("boom") }
-        worker.join()
+        startWorker { running.set(false); error("boom") }.join()
 
-        assertEquals(listOf("u"), raw.lrange(queue, 0, -1))
+        assertEquals(listOf("https://a.test/1"), raw.lrange(RedisKeys.frontier("a.test"), 0, -1))
         assertEquals(0, raw.llen(processing))
-        assertEquals("1", raw.hget(RedisKeys.ATTEMPTS, "u"))
+        assertEquals("1", raw.hget(RedisKeys.ATTEMPTS, "https://a.test/1"))
     }
 
     @Test
     fun `url failing past maxAttempts is dead-lettered and counted`() = runBlocking {
-        raw.hset(RedisKeys.ATTEMPTS, "u", "3")
-        redis.pushUrl(queue, "u")
+        raw.hset(RedisKeys.ATTEMPTS, "https://a.test/1", "3")
+        redis.seed(listOf(n("https://a.test/1")))
 
-        val worker = startWorker { running.set(false); error("boom") }
-        worker.join()
+        startWorker { running.set(false); error("boom") }.join()
 
-        assertEquals(listOf("u"), raw.lrange(RedisKeys.DEAD, 0, -1))
-        assertEquals(0, raw.llen(queue))
+        assertEquals(listOf("https://a.test/1"), raw.lrange(RedisKeys.DEAD, 0, -1))
+        assertEquals(0, raw.llen(RedisKeys.frontier("a.test")))
         assertEquals(1.0, registry.counter("crawler.dead_lettered").count())
     }
 
     @Test
-    fun `cancellation right after processUrl returns still acks exactly once`() = runBlocking {
-        redis.pushUrl(queue, "u")
+    fun `cancellation right after process returns still acks exactly once`() = runBlocking {
+        redis.seed(listOf(n("https://a.test/1")))
 
-        val worker = startWorker {
-            currentCoroutineContext().job.cancel()        // cancellation arrives as processing completes
-            UrlOutcome.DONE
-        }
+        val worker = startWorker { currentCoroutineContext().job.cancel() }
         worker.join()
 
         assertTrue(worker.isCancelled)
         assertEquals(0, raw.llen(processing))
-        assertEquals(0, raw.llen(queue))                  // not re-pushed by any recovery path
-        assertNull(raw.hget(RedisKeys.ATTEMPTS, "u"))
+        assertEquals(0, raw.llen(RedisKeys.frontier("a.test")))       // not re-pushed by any recovery path
+        assertNull(raw.hget(RedisKeys.ATTEMPTS, "https://a.test/1"))
     }
 
     @Test
-    fun `leftover url in the processing list is requeued on worker startup`() = runBlocking {
-        raw.lpush(processing, "old")
-        redis.pushUrl(queue, "new")
-        val seen = CopyOnWriteArrayList<String>()
+    fun `leftovers from a crashed process are recovered with attempt counting on startup`() = runBlocking {
+        raw.sadd(RedisKeys.ALLOWED_HOSTS, "old.test")
+        raw.lpush(processing, RedisKeys.payload("old.test", "https://old.test/1"))
+        val attemptsSeen = CopyOnWriteArrayList<String?>()
         val inflight = CopyOnWriteArrayList<Long>()
 
-        val worker = startWorker { u ->
-            seen += u
+        startWorker { claim ->
+            attemptsSeen += raw.hget(RedisKeys.ATTEMPTS, claim.url)
             inflight += raw.llen(processing)
-            if (seen.size == 2) running.set(false)
-            UrlOutcome.DONE
-        }
-        worker.join()
+            running.set(false)
+        }.join()
 
-        assertEquals(setOf("old", "new"), seen.toSet())
-        assertEquals(listOf(1L, 1L), inflight)            // never more than one URL per worker
+        assertEquals(listOf<String?>("1"), attemptsSeen)          // recovered with REAP semantics, not DRAIN
+        assertEquals(listOf(1L), inflight)                         // never more than one URL per worker
         assertEquals(0, raw.llen(processing))
-        assertEquals(0, raw.llen(queue))
+    }
+
+    @Test
+    fun `worker stops at the page cap`() = runBlocking {
+        redis.seed(listOf(n("https://a.test/1"), n("https://b.test/1"), n("https://c.test/1")))
+        val seen = CopyOnWriteArrayList<String>()
+
+        withTimeout(10_000) { startWorker(settings.copy(maxPages = 2)) { seen += it.url }.join() }
+
+        assertEquals(2, seen.size)
+        assertEquals(1.0, registry.counter("crawler.claim.result", "result", "cap").count())
+    }
+
+    @Test
+    fun `worker exits after idleExitMs of continuous empty claims`() = runBlocking {
+        withTimeout(5_000) { startWorker { }.join() }
+        assertTrue(registry.counter("crawler.claim.result", "result", "empty").count() >= 1.0)
     }
 }

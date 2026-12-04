@@ -5,8 +5,9 @@ A high-performance, asynchronous web crawler built with Kotlin Coroutines for ef
 ## Key Features
 
 *   **Massively Concurrent:** Utilizes Kotlin Coroutines (`Dispatchers.IO` and `Dispatchers.Default`) to run lightweight workers, maximizing network throughput without thread-blocking.
-*   **Polite & Compliant:** Features a custom `robots.txt` parser that caches policies in Redis, strictly obeys `Disallow` directives, and implements token-bucket rate limiting based on `Crawl-delay`.
-*   **Distributed Architecture Ready:** Uses Redis as a centralized message broker for the crawl queue (`lpush`/`brpop`) and a shared `visited:urls` set, allowing horizontal scaling across multiple crawler instances.
+*   **Polite & Compliant:** A per-host frontier in Redis guarantees at most one request in flight per host and at least the `Crawl-delay` (clamped to `MIN_CRAWL_DELAY_MS`..`MAX_CRAWL_DELAY_MS`) between the end of one request and the start of the next. A custom `robots.txt` parser (cached in-process and in Redis) is consulted inside the host's slot before each page.
+*   **Many Domains at Once:** Workers claim *hosts* that are ready, so throughput scales with the number of hosts instead of being stuck at one page per crawl delay. No worker ever picks up work it is not allowed to do, so nothing busy-spins.
+*   **Distributed & Crash-Safe:** All state lives in Redis and every state change is one atomic Lua script, so any number of crawler instances can run together. Each claimed URL sits in its worker's processing list until it is fully handled; heartbeats, a reaper and a dead-letter list guarantee no URL is lost when a process dies (at-least-once).
 *   **Native Full-Text Search:** Bypasses basic `LIKE` queries by leveraging PostgreSQL's `tsvector` and `tsquery`. Automatically weights titles over body content (`setweight`) and queries against a fast GIN index.
 *   **Automated Migrations:** Uses Flyway to manage database schemas, ensuring the database is always in the correct state before the crawler starts.
 
@@ -68,26 +69,69 @@ Env vars: `API_HOST` (0.0.0.0), `API_PORT` (8080), `DB_POOL_SIZE` (10), plus the
 |--------|------|-------------|
 | GET  | `/health` | `{"status":"UP"}`; doesn't touch the DB |
 | GET  | `/api/v1/search?q=love&limit=10&offset=0` | Postgres full-text search (`plainto_tsquery`, ranked, with highlighted snippet). `limit` 1–100, default 10 |
-| GET  | `/api/v1/stats` | `pagesIndexed`, `queueLength`, `visitedUrls` |
-| POST | `/api/v1/seeds` | Body `{"urls":["https://..."]}` (1–100 http(s) URLs). Returns **202** with `accepted` / `alreadySeen` |
+| GET  | `/api/v1/stats` | `pagesIndexed`, `queueLength` (URLs waiting across all host frontiers), `visitedUrls` |
+| POST | `/api/v1/seeds` | Body `{"urls":["https://..."]}` (1–100 http(s) URLs). Adds their hosts to the crawl scope and enqueues them; returns **202** with `accepted` / `alreadySeen` |
 
 Every error is JSON: `{"error":"validation_failed","message":"...","details":["..."]}`.
-    *Note: The crawler is currently hardcoded to seed from `https://quotes.toscrape.com/` and limits itself to 1,000 pages or a 10-second idle timeout.*
+
+## Configuration (crawler)
+
+All settings are environment variables, validated at startup (a bad value stops the process with a clear message).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SEED_URLS` | `SEED_URL`, else `https://quotes.toscrape.com/` | Comma-separated start URLs. Their hosts are the crawl scope; links to other hosts are ignored. |
+| `WORKERS` | 100 | Worker coroutines per instance |
+| `MAX_PAGES` | 5000 | URLs claimed across all instances before workers stop (`crawler:claimed`) |
+| `MIN_CRAWL_DELAY_MS` / `MAX_CRAWL_DELAY_MS` | 500 / 30000 | Gap between two requests to a host when robots.txt sets none / cap on a robots.txt `Crawl-delay` |
+| `REQUEST_TIMEOUT_MS` | 15000 | HTTP request timeout |
+| `DOMAIN_HOLD_MS` | 2 × timeout + 5000 | How long a claim holds its host if the worker never releases it (crash) |
+| `CLAIM_MAX_WAIT_MS` | 1000 | Longest sleep between two claims |
+| `IDLE_EXIT_MS` | 60000 | A worker stops after this long with nothing at all to crawl |
+| `HEARTBEAT_TTL_MS` / `HEARTBEAT_INTERVAL_MS` | 30000 / 10000 | Instance liveness |
+| `REAPER_INTERVAL_MS` | 30000 | How often each instance looks for dead instances' URLs |
+| `MAX_ATTEMPTS` | 3 | Recoveries before a URL goes to `crawler:dead` |
+| `INSTANCE_ID` | `<hostname>-<pid>-<random>` | Owner of this instance's processing lists |
+| `USER_AGENT` | `FaisalCrawler/1.0 (+...)` | Sent on every request; its product token (`FaisalCrawler`) is matched against robots.txt groups |
+| `METRICS_PORT` | 8081 | Prometheus `/metrics` |
 
 ## Architecture Overview
 
-1.  **Initialization:** The `main` function connects to Postgres and Redis, clears any stale queues, seeds the starting URL, and launches 10 concurrent worker coroutines.
-2.  **Extraction:** Workers execute a blocking pop (`brpop`) on the Redis queue. When a URL is received, it is checked against the target domain's `robots.txt` rules and rate limits.
-3.  **Processing:** If allowed, the HTML is fetched. Jsoup parses the DOM to extract the title, text content (capped at 100k characters for performance), and all absolute outbound links.
-4.  **Storage:** The parsed data is upserted into PostgreSQL using Exposed.
-5.  **Discovery:** New, unvisited URLs from the same domain are pushed back into the Redis queue for further crawling.
+```
+seed / link --ENQUEUE--> crawler:frontier:<host> (LIST)    crawler:domains:ready (ZSET host -> ready-at ms)
+                                     |                                  |
+                worker --CLAIM------>+-- lowest ready host, oldest URL -+--> crawler:processing:<worker> "host\turl"
+                   |                                                         host held until now + DOMAIN_HOLD_MS
+                   +-- robots.txt + page fetch (inside the host's slot)
+                   +--RELEASE--> host ready again at now + crawl delay
+                   +-- parse, save to Postgres, ENQUEUE links
+                   +--ACK------> URL leaves the processing list
+```
+
+1.  **ENQUEUE** (one Lua script per page's links or per seed batch): out-of-scope hosts are skipped and not marked visited; `SADD visited:urls` dedups; new URLs are pushed onto their host's frontier and the host is added to `crawler:domains:ready` with `ZADD NX`, so a held or cooling-down host keeps its future score.
+2.  **CLAIM**: takes the ready host with the lowest score (fair round-robin), pops its oldest URL into the worker's processing list, and holds the host by moving its score to `now + DOMAIN_HOLD_MS` and recording the holder. If no host is ready it returns how long to wait (or `EMPTY`/`CAP`). A ready host with an empty frontier is dropped here, and only here.
+3.  **RELEASE**: right after the network part (not after parsing or saving), in a `finally`, so it runs exactly once per claim. The host's score becomes `now + crawl delay` (0 if the slot made no request to the host). Only the recorded holder may release (fencing).
+4.  **ACK / RETRY / REAP / DRAIN**: a URL leaves its processing list only when it is done (ACK). An unexpected exception puts it back in its frontier and counts an attempt (RETRY); a dead instance's URLs are recovered by any instance's reaper (REAP, attempts counted); a graceful shutdown gives them back without counting (DRAIN). Past `MAX_ATTEMPTS` a URL goes to `crawler:dead`.
+
+All timestamps come from Redis `TIME`, so instances never compare JVM clocks. The scripts touch keys they compute themselves, so they work on a single Redis (or primary + replicas) but **not on Redis Cluster**.
+
+## Accepted trade-offs
+
+*   **At-least-once:** a URL can be crawled twice after a crash or a missed heartbeat. Saves are upserts on the unique `url` column, so this is harmless.
+*   **Redirects** are followed by the HTTP client, so a redirect to another host is fetched inside the original host's slot, outside the target host's politeness.
+*   **Politeness is per host name**, not per IP or registered domain (`www.x.com` and `x.com` are separate hosts).
+*   **robots.txt and the first page** of a host are fetched back to back in the same slot.
+*   **Unbounded growth:** `visited:urls` and the frontier lists are never trimmed.
+
+## Upgrading from the shared-queue version
+
+*   **Stop every old-version crawler before starting the new version.** Running old and new versions together is not supported: old workers would keep taking from `crawler:queue` with the old logic.
+*   On startup (and at the end of every reaper pass) the new version moves each entry of the old `crawler:queue` into its host's frontier and adds that host to the crawl scope, one atomic compare-and-move per URL. Entries that are not valid URLs go to `crawler:dead`.
+*   URLs left in an old instance's processing list (bare URLs, no host prefix) are recovered by the reaper through the same path.
 
 ## Future Enhancements
 
-*   **Ktor Integration:** Implement the Ktor Client (CIO Engine) for the networking layer to leverage idiomatic, fully non-blocking asynchronous HTTP requests natively designed for Kotlin Coroutines.
+*   **Redirects through the frontier:** stop following redirects in the client and ENQUEUE the `Location` target instead, so every request to every host goes through that host's slot.
 *   **Dockerization:** Add a `docker-compose.yml` to spin up the required PostgreSQL and Redis instances automatically, ensuring a frictionless setup for new contributors.
-*   **Configuration Management:** Extract hardcoded database credentials, Redis hosts, seed URLs, and worker counts into environment variables or a `.conf` file using a library like HOCON or Dotenv.
-*   **Reliable Queuing:** Upgrade the Redis `brpop` implementation to `RPOPLPUSH` (or Redis Streams) to create a dead-letter queue. This ensures that if a worker crashes mid-crawl, the URL is not lost.
-*   **Advanced URL Normalization:** Implement aggressive URL normalization (stripping fragments `#`, sorting query parameters, normalizing trailing slashes) to prevent the crawler from processing duplicate pages.
-*   **Testing Suite:** Introduce JUnit5, MockK, and Testcontainers to spin up ephemeral Postgres/Redis instances for robust integration testing.
-*   **Structured Logging:** Replace `println()` statements with a proper SLF4J implementation (e.g., Logback) to provide searchable, leveled logs (INFO, WARN, ERROR) for better observability.
+*   **Bounded state:** expire or compact `visited:urls` (e.g. a Bloom filter) and cap per-host frontier lengths.
+*   **Advanced URL Normalization:** sort query parameters, normalise trailing slashes and strip tracking parameters to catch more duplicate pages.

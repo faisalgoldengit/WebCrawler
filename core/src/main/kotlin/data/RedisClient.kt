@@ -2,33 +2,52 @@ package org.example.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import redis.clients.jedis.Jedis
 import redis.clients.jedis.JedisPool
 import redis.clients.jedis.JedisPoolConfig
-import redis.clients.jedis.args.ListDirection
+import redis.clients.jedis.exceptions.JedisNoScriptException
 import redis.clients.jedis.params.ScanParams
 import redis.clients.jedis.params.SetParams
-import org.example.data.RobotPolicy
-import org.example.data.RobotTXTparser
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlin.math.exp
+import java.util.concurrent.ConcurrentHashMap
 
-// Redis key names shared by the crawler and the API. The API pushes seeds into QUEUE, so both
-// processes must use these constants rather than their own literals.
+private val log = org.slf4j.LoggerFactory.getLogger("RedisClient")
+
+// Redis key names shared by the crawler and the API (and interpolated into the Lua scripts), so no process
+// uses its own literals.
 //
-// Reliable queue layout (at-least-once):
-//   QUEUE                      producers LPUSH, workers BLMOVE RIGHT -> LEFT into their processing list
-//   processing(workerId)       the (at most one) URL a worker is handling; removed only on completion
+// Per-host frontier (at-least-once):
+//   frontier(host)             LIST   URLs waiting for this host. Producers LPUSH, CLAIM RPOPs (FIFO)
+//   DOMAINS_READY              ZSET   host -> epoch ms when it may next be claimed (hold expiry or cooldown end)
+//   DOMAINS_HOLDER             HASH   host -> workerId currently holding it (fences late RELEASEs)
+//   ALLOWED_HOSTS              SET    crawl scope; a seed adds its host, links to other hosts are ignored
+//   FRONTIER_SIZE              STRING total URLs across all frontier lists (gauge)
+//   CLAIMED                    STRING URLs claimed so far (page cap)
+//   processing(workerId)       LIST   "host\turl" the worker is handling (at most one); removed only on completion
 //   alive(instanceId)          heartbeat with a TTL; when it expires the instance's processing lists are reaped
-//   ATTEMPTS                   hash url -> how many times it was recovered after a crash/failure
-//   DEAD                       URLs that were recovered more than MAX_ATTEMPTS times (poison URLs)
+//   ATTEMPTS / DEAD            HASH url -> recoveries / LIST of URLs recovered more than MAX_ATTEMPTS times
+//   LEGACY_QUEUE               the pre-frontier shared queue; only drained by the migration now
+//
+// Note: FRONTIER_SIZE shares the frontier prefix, so a host literally named "size" would collide with it.
 object RedisKeys {
-    const val QUEUE = "crawler:queue"
     const val VISITED = "visited:urls"
+    const val FRONTIER_PREFIX = "crawler:frontier:"
+    const val FRONTIER_SIZE = "crawler:frontier:size"
+    const val DOMAINS_READY = "crawler:domains:ready"
+    const val DOMAINS_HOLDER = "crawler:domains:holder"
+    const val ALLOWED_HOSTS = "crawler:allowed_hosts"
+    const val CLAIMED = "crawler:claimed"
+    const val LEGACY_QUEUE = "crawler:queue"
     const val PROCESSING_PREFIX = "crawler:processing:"
     const val PROCESSING_PATTERN = "$PROCESSING_PREFIX*"
     const val ATTEMPTS = "crawler:attempts"
     const val DEAD = "crawler:dead"
+
+    fun frontier(host: String) = "$FRONTIER_PREFIX$host"
+
+    // Processing-list entry. A tab never appears in a normalised URL or host, so it is a safe separator.
+    fun payload(host: String, url: String) = "$host\t$url"
 
     // workerId is "<instanceId>:<n>", so the key is "crawler:processing:<instanceId>:<n>".
     fun processing(workerId: String) = "$PROCESSING_PREFIX$workerId"
@@ -42,12 +61,8 @@ object RedisKeys {
     }
 }
 
-// What happened to a URL that was moved out of a processing list after a failure or crash.
-enum class RequeueResult { REQUEUED, DEAD_LETTERED, NOT_FOUND }
-
 // host/port default to localhost:6379; the API and the crawler pass the values from REDIS_HOST / REDIS_PORT.
-// maxTotal must exceed the number of crawler workers: each one holds a connection while blocked in BLMOVE,
-// and the heartbeat must never wait behind them or the instance would look dead.
+// The crawler sizes maxTotal above its worker count so the heartbeat never waits for a connection.
 class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 32){
     private val pool = JedisPool(
         JedisPoolConfig().apply {
@@ -59,38 +74,18 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
         host, port
     )
 
-    suspend fun pushUrl(queueKey:String,url: String)=withContext(Dispatchers.IO){
-
-        pool.resource.use{jedis->
-            jedis.lpush(queueKey,url)
-
-        }
-    }
-
-    suspend fun popUrlBlocking(queueKey:String,timeout:Int=0):String?=withContext(Dispatchers.IO){
-            pool.resource.use{jedis->
-                jedis.brpop(timeout.toDouble(),queueKey)?.value
-            }
-
-    }
-
     suspend fun markVisitedIfNew(url:String):Boolean=withContext(Dispatchers.IO) {
         pool.resource.use { jedis ->
-            jedis.sadd("visited:urls",url)==1L
+            jedis.sadd(RedisKeys.VISITED,url)==1L
 
         }
     }
     suspend fun VisitedSize():Long=withContext(Dispatchers.IO){
 
         pool.resource.use {jedis->
-            jedis.scard("visited:urls")
+            jedis.scard(RedisKeys.VISITED)
 
         }
-    }
-
-    // Number of URLs currently waiting in the crawl queue (LLEN).
-    suspend fun queueSize(queueKey: String): Long = withContext(Dispatchers.IO) {
-        pool.resource.use { jedis -> jedis.llen(queueKey) }
     }
 
     suspend fun cacheRobotsTxt(domain:String, policy: RobotPolicy?, ttl:Long=86400)=withContext(Dispatchers.IO){
@@ -101,27 +96,12 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
         }
     }
 
-    suspend fun getCachedRobotsTxt(domain:String): RobotPolicy?=withContext(Dispatchers.IO){
-        pool.resource.use{jedis ->
-            // Cache miss -> jedis returns null; return null so the caller fetches robots.txt.
-            // (A cached "null" string, stored after a failed fetch, still decodes to null.)
-            jedis.get("robots:$domain")?.let { Json.decodeFromString<RobotPolicy?>(it) }
-        }
-
-    }
-
-    suspend fun isDomainAvailable(domain:String,delayMs: Long): Boolean=withContext(Dispatchers.IO){
-        if(delayMs<=0){
-            return@withContext true
-        }
+    // null = cache miss. A hit may still carry a null policy: the last fetch failed and is cached briefly.
+    suspend fun getCachedRobots(domain: String): CachedRobots? = withContext(Dispatchers.IO) {
         pool.resource.use { jedis ->
-            val key = "ratelimit:$domain"
-            val now = System.currentTimeMillis()
-
-            val expire = now+delayMs
-            val result = jedis.set(key, expire.toString(),redis.clients.jedis.params.SetParams().nx().px(delayMs))
-
-            result!=null
+            val key = "robots:$domain"
+            val content = jedis.get(key) ?: return@use null
+            CachedRobots(Json.decodeFromString<RobotPolicy?>(content), jedis.pttl(key).coerceAtLeast(0))
         }
     }
 
@@ -130,73 +110,108 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
             jedis.del(key)
         }
     }
-    fun queueLength(queueKey: String):Long =
-        pool.resource.use{jedis->
-            jedis.llen(queueKey)
-        }
 
-    // ---- Reliable queue ----
+    // ---- Per-host frontier (scripts and their atomicity: see FrontierScripts) ----
 
-    // Atomically moves the oldest URL from the queue into the worker's processing list (BLMOVE RIGHT LEFT,
-    // matching the LPUSH producers), so a URL is always in Redis even while a worker handles it.
-    suspend fun takeUrl(queueKey: String, processingKey: String, timeout: Int): String? = withContext(Dispatchers.IO) {
+    // New links / seeds. Chunked so one script never blocks Redis for long; each pair is independent anyway.
+    suspend fun enqueue(urls: List<NormalizedUrl>): EnqueueResult = withContext(Dispatchers.IO) {
         pool.resource.use { jedis ->
-            jedis.blmove(queueKey, processingKey, ListDirection.RIGHT, ListDirection.LEFT, timeout.toDouble())
+            val statuses = urls.chunked(500).flatMap { chunk ->
+                val args = chunk.flatMap { listOf(it.host, it.url) }
+                (jedis.run(FrontierScripts.ENQUEUE, emptyList(), args) as List<*>).map {
+                    when (it as Long) {
+                        1L -> EnqueueStatus.NEW
+                        0L -> EnqueueStatus.DUPLICATE
+                        else -> EnqueueStatus.OUT_OF_SCOPE
+                    }
+                }
+            }
+            EnqueueResult(statuses)
         }
     }
 
-    // Completion: the URL leaves the processing list. clearAttempts is false when the URL was only
-    // requeued (rate limit) and its crash counter must survive.
-    suspend fun ackUrl(processingKey: String, url: String, clearAttempts: Boolean) = withContext(Dispatchers.IO) {
+    // Seeds define the crawl scope: their hosts are allowed first, then they are enqueued like links.
+    suspend fun seed(urls: List<NormalizedUrl>): EnqueueResult {
+        if (urls.isEmpty()) return EnqueueResult(emptyList())
+        withContext(Dispatchers.IO) {
+            pool.resource.use { jedis -> jedis.sadd(RedisKeys.ALLOWED_HOSTS, *urls.map { it.host }.distinct().toTypedArray()) }
+        }
+        return enqueue(urls)
+    }
+
+    suspend fun claim(workerId: String, processingKey: String, holdMs: Long, maxPages: Int): Claim =
+        withContext(Dispatchers.IO) {
+            pool.resource.use { jedis ->
+                val reply = jedis.run(FrontierScripts.CLAIM, listOf(processingKey),
+                    listOf(workerId, holdMs.toString(), maxPages.toString())) as List<*>
+                when (reply[0]) {
+                    "URL" -> Claim.Url(reply[1] as String, reply[2] as String)
+                    "WAIT" -> Claim.Wait((reply[1] as String).toDouble().toLong())
+                    "EMPTY" -> Claim.Empty
+                    else -> Claim.Cap
+                }
+            }
+        }
+
+    // false = this worker no longer holds the host (its hold expired), so nothing changed.
+    suspend fun release(host: String, workerId: String, delayMs: Long): Boolean = withContext(Dispatchers.IO) {
+        pool.resource.use { jedis ->
+            jedis.run(FrontierScripts.RELEASE, emptyList(), listOf(host, workerId, delayMs.toString())) == 1L
+        }
+    }
+
+    // Completion: the URL leaves the processing list and its crash counter is cleared.
+    suspend fun ackUrl(processingKey: String, host: String, url: String) = withContext(Dispatchers.IO) {
         pool.resource.use { jedis ->
             jedis.multi().use { tx ->
-                tx.lrem(processingKey, 1, url)
-                if (clearAttempts) tx.hdel(RedisKeys.ATTEMPTS, url)
+                tx.lrem(processingKey, 1, RedisKeys.payload(host, url))
+                tx.hdel(RedisKeys.ATTEMPTS, url)
                 tx.exec()
             }
         }
     }
 
-    // Domain is rate-limited: put the URL back at the end of the queue and release it in one transaction,
-    // so it is never in neither list.
-    suspend fun requeueRateLimited(queueKey: String, processingKey: String, url: String) = withContext(Dispatchers.IO) {
-        pool.resource.use { jedis ->
-            jedis.multi().use { tx ->
-                tx.lpush(queueKey, url)
-                tx.lrem(processingKey, 1, url)
-                tx.exec()
+    // A live worker failed on this URL: back to its host frontier (or DEAD), counting the attempt.
+    suspend fun retryFailed(processingKey: String, host: String, url: String, maxAttempts: Int): RequeueResult =
+        withContext(Dispatchers.IO) {
+            pool.resource.use { jedis ->
+                toRequeueResult(jedis.run(FrontierScripts.RETRY, listOf(processingKey),
+                    listOf(RedisKeys.payload(host, url), maxAttempts.toString())))
             }
+        }
+
+    // Reaper / crashed-worker startup: one URL out of the processing list, counting the attempt. null = list empty.
+    suspend fun reapOne(processingKey: String, maxAttempts: Int): RequeueResult? = withContext(Dispatchers.IO) {
+        pool.resource.use { jedis ->
+            toRequeueResult(jedis.run(FrontierScripts.REAP, listOf(processingKey), listOf(maxAttempts.toString())))
+                .takeUnless { it == RequeueResult.NOT_FOUND }
         }
     }
 
-    // A worker failed on this URL with an unexpected exception: move it back (or to DEAD) and count the attempt.
-    // Does nothing if the URL is no longer in the processing list, so it can never create a duplicate.
-    suspend fun retryFailed(queueKey: String, processingKey: String, url: String, maxAttempts: Int): RequeueResult =
-        withContext(Dispatchers.IO) {
-            pool.resource.use { jedis ->
-                val keys = listOf(processingKey, queueKey, RedisKeys.ATTEMPTS, RedisKeys.DEAD)
-                toRequeueResult(jedis.eval(RETRY_SCRIPT, keys, listOf(maxAttempts.toString(), url)))
-            }
-        }
+    // Graceful shutdown: give everything back without counting attempts (not the URL's fault).
+    suspend fun drainProcessing(processingKey: String): Int = withContext(Dispatchers.IO) {
+        pool.resource.use { jedis -> (jedis.run(FrontierScripts.DRAIN, listOf(processingKey), emptyList()) as Long).toInt() }
+    }
 
-    // Reaper step: moves one URL out of a dead instance's processing list (or to DEAD), counting the attempt.
-    // Atomic per element, so several reapers can drain the same list concurrently without a lock.
-    // Returns null once the list is empty.
-    suspend fun reapOne(queueKey: String, processingKey: String, maxAttempts: Int): RequeueResult? =
-        withContext(Dispatchers.IO) {
-            pool.resource.use { jedis ->
-                val keys = listOf(processingKey, queueKey, RedisKeys.ATTEMPTS, RedisKeys.DEAD)
-                toRequeueResult(jedis.eval(REAP_SCRIPT, keys, listOf(maxAttempts.toString())))
-                    .takeUnless { it == RequeueResult.NOT_FOUND }
-            }
-        }
-
-    // Graceful shutdown / worker startup: give everything back without counting attempts (not the URL's fault).
-    suspend fun drainProcessing(queueKey: String, processingKey: String): Int = withContext(Dispatchers.IO) {
+    // Moves every entry of the pre-frontier crawler:queue into its host frontier, one compare-and-move per URL:
+    // read the tail, normalise it here (Lua can't), and let MIGRATE_ONE pop it only if it is still the tail.
+    // Accepts bare URLs and "host\turl" payloads (the host is re-derived from the URL). Malformed entries go to
+    // DEAD in the same atomic step, so they can never block the tail. Safe to run from several instances at once.
+    suspend fun migrateLegacyQueue(): MigrationResult = withContext(Dispatchers.IO) {
         pool.resource.use { jedis ->
             var moved = 0
-            while (jedis.lmove(processingKey, queueKey, ListDirection.RIGHT, ListDirection.LEFT) != null) moved++
-            moved
+            var dead = 0
+            while (true) {
+                val tail = jedis.lindex(RedisKeys.LEGACY_QUEUE, -1) ?: break
+                val target = normalizeUrl(tail.substringAfter('\t'))
+                val args = listOf(tail, target?.host ?: "", target?.url ?: "")
+                when (jedis.run(FrontierScripts.MIGRATE_ONE, emptyList(), args) as Long) {
+                    1L -> moved++
+                    2L -> { dead++; log.warn("Malformed legacy queue entry moved to ${RedisKeys.DEAD}: ${tail.take(200)}") }
+                    // 0: the tail changed under us (another migrator); read it again
+                }
+            }
+            MigrationResult(moved, dead)
         }
     }
 
@@ -228,7 +243,9 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
         }
     }
 
-    // Sum of LLEN over the given processing lists, in one round trip (used by the in-flight gauge).
+    // ---- Gauges (called synchronously by Micrometer) ----
+
+    // Sum of LLEN over the given processing lists, in one round trip.
     fun processingLength(keys: List<String>): Long =
         pool.resource.use { jedis ->
             jedis.pipelined().use { pipe ->
@@ -238,40 +255,31 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
             }
         }
 
+    fun frontierSize(): Long = pool.resource.use { jedis -> jedis.get(RedisKeys.FRONTIER_SIZE)?.toLong() ?: 0L }
+    fun domainsTracked(): Long = pool.resource.use { jedis -> jedis.zcard(RedisKeys.DOMAINS_READY) }
+    fun domainsHeld(): Long = pool.resource.use { jedis -> jedis.hlen(RedisKeys.DOMAINS_HOLDER) }
+
     fun close() = pool.close()
 
-    private companion object {
-        // KEYS: 1 processing, 2 queue, 3 attempts, 4 dead. ARGV: 1 maxAttempts.
-        // Returns 1 = requeued, 2 = dead-lettered.
-        const val REQUEUE_OR_DEAD = """
-            local n = redis.call('HINCRBY', KEYS[3], url, 1)
-            if n > tonumber(ARGV[1]) then
-                redis.call('LPUSH', KEYS[4], url)
-                return 2
-            end
-            redis.call('LPUSH', KEYS[2], url)
-            return 1
-        """
+    // SCRIPT LOAD once per script, then EVALSHA. If Redis lost its script cache (restart, SCRIPT FLUSH), the
+    // EVALSHA fails with NOSCRIPT and EVAL runs the source instead (which also caches it again).
+    private val loadedScripts = ConcurrentHashMap.newKeySet<String>()
 
-        // ARGV[2] = url. Only acts if the URL was really in the processing list (returns 0 otherwise).
-        const val RETRY_SCRIPT = """
-            local url = ARGV[2]
-            if redis.call('LREM', KEYS[1], 1, url) == 0 then return 0 end
-        """ + REQUEUE_OR_DEAD
-
-        // Pops one URL from the processing list (returns 0 when it is empty).
-        const val REAP_SCRIPT = """
-            local url = redis.call('RPOP', KEYS[1])
-            if not url then return 0 end
-        """ + REQUEUE_OR_DEAD
-
-        fun toRequeueResult(reply: Any?) = when (reply as Long) {
-            1L -> RequeueResult.REQUEUED
-            2L -> RequeueResult.DEAD_LETTERED
-            else -> RequeueResult.NOT_FOUND
+    private fun Jedis.run(script: LuaScript, keys: List<String>, args: List<String>): Any? {
+        if (script.sha !in loadedScripts) {
+            scriptLoad(script.source)
+            loadedScripts += script.sha
+        }
+        return try {
+            evalsha(script.sha, keys, args)
+        } catch (e: JedisNoScriptException) {
+            eval(script.source, keys, args)
         }
     }
 
-
-
+    private fun toRequeueResult(reply: Any?) = when (reply as Long) {
+        1L -> RequeueResult.REQUEUED
+        2L -> RequeueResult.DEAD_LETTERED
+        else -> RequeueResult.NOT_FOUND
+    }
 }

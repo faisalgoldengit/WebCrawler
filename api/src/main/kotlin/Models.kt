@@ -31,7 +31,7 @@ data class SearchResponse(
 @Serializable
 data class StatsResponse(
     val pagesIndexed: Long,   // rows in the Postgres `pages` table
-    val queueLength: Long,    // URLs waiting in the Redis crawl queue
+    val queueLength: Long,    // URLs waiting across all host frontiers (crawler:frontier:size)
     val visitedUrls: Long,    // URLs the crawler has ever seen (Redis set)
 )
 

@@ -25,6 +25,7 @@ dependencies {
     // PrometheusMeterRegistry and the /metrics text format
     api("io.micrometer:micrometer-registry-prometheus")
     implementation(libs.jedis)
+    implementation(libs.okhttp)            // HttpUrl: the single URL normaliser
     implementation(libs.postgresql)        // JDBC driver
     implementation(libs.flyway.core)
     implementation(libs.flyway.postgresql)

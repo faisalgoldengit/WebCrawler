@@ -1,0 +1,28 @@
+package org.example.data
+
+// Result of CLAIM: a URL whose host this worker now holds, how long until some host is ready,
+// nothing to crawl at all, or the page cap reached.
+sealed interface Claim {
+    data class Url(val host: String, val url: String) : Claim
+    data class Wait(val ms: Long) : Claim
+    data object Empty : Claim
+    data object Cap : Claim
+}
+
+enum class EnqueueStatus { NEW, DUPLICATE, OUT_OF_SCOPE }
+
+// One status per URL passed to ENQUEUE, in the same order.
+data class EnqueueResult(val statuses: List<EnqueueStatus>) {
+    val new get() = statuses.count { it == EnqueueStatus.NEW }
+    val duplicate get() = statuses.count { it == EnqueueStatus.DUPLICATE }
+    val outOfScope get() = statuses.count { it == EnqueueStatus.OUT_OF_SCOPE }
+}
+
+// Legacy crawler:queue entries moved into frontiers, and malformed ones sent to crawler:dead.
+data class MigrationResult(val moved: Int, val dead: Int)
+
+// What happened to a URL that was moved out of a processing list after a failure or crash.
+enum class RequeueResult { REQUEUED, DEAD_LETTERED, NOT_FOUND }
+
+// robots.txt policy as cached in Redis (null policy = the last fetch failed), with the cache entry's remaining TTL.
+data class CachedRobots(val policy: RobotPolicy?, val ttlMs: Long)

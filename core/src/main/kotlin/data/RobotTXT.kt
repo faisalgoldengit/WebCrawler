@@ -72,13 +72,15 @@ class RobotTXTparser{
             }
         }
         flush()
-        val exact = blocks.firstOrNull { it.first.contains(userAgent.lowercase()) }
+        // Groups are matched on the product token ("FaisalCrawler" in "FaisalCrawler/1.0 (+https://...)").
+        val token = userAgent.substringBefore('/').trim().lowercase()
+        val exact = blocks.firstOrNull { it.first.contains(token) }
         val wildcard = blocks.firstOrNull { it.first.contains("*") }
         val chosen = exact ?: wildcard
 
         return RobotPolicy(
             rules = chosen?.second?:emptyList(),
-            crawlDelayMs = chosen?.third?:500L,
+            crawlDelayMs = chosen?.third,       // null = no Crawl-delay: the crawler applies its own minimum
             sitemaps=sitemaps
         )
 

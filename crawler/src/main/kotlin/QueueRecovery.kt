@@ -11,10 +11,12 @@ import kotlin.coroutines.cancellation.CancellationException
 
 private val log = org.slf4j.LoggerFactory.getLogger("QueueRecovery")
 
-data class ReapResult(val requeued: Int, val deadLettered: Int)
+// requeued / deadLettered: URLs recovered from dead instances' processing lists.
+// legacyMigrated / legacyDead: entries of the pre-frontier crawler:queue moved into frontiers / malformed ones.
+data class ReapResult(val requeued: Int, val deadLettered: Int, val legacyMigrated: Int = 0, val legacyDead: Int = 0)
 
 // Keeps instance:<id>:alive set while this process lives. If the process dies the key expires after ttlMs
-// and the reapers of the other instances move its processing lists back to the queue.
+// and the reapers of the other instances move its processing lists back to their host frontiers.
 // A process that stalls longer than ttlMs (GC pause, starved pool) is reaped while still alive, so its
 // in-flight URLs may be crawled twice: accepted, saves are upserts.
 suspend fun runHeartbeat(redisClient: RedisClient, instanceId: String, ttlMs: Long, intervalMs: Long) {
@@ -30,7 +32,7 @@ suspend fun runHeartbeat(redisClient: RedisClient, instanceId: String, ttlMs: Lo
     }
 }
 
-// One pass over every processing list. Lists whose instance has no heartbeat are drained back to the queue,
+// One pass over every processing list. Lists whose instance has no heartbeat are drained back to their host frontiers,
 // one atomic Lua step per URL. Every instance runs this; two reapers on the same list never move a URL twice
 // because each step pops it, so no lock is needed.
 suspend fun reapOnce(redisClient: RedisClient, maxAttempts: Int): ReapResult {
@@ -41,7 +43,7 @@ suspend fun reapOnce(redisClient: RedisClient, maxAttempts: Int): ReapResult {
         if (redisClient.isAlive(instanceId)) continue
 
         while (true) {
-            when (redisClient.reapOne(RedisKeys.QUEUE, key, maxAttempts) ?: break) {
+            when (redisClient.reapOne(key, maxAttempts) ?: break) {
                 RequeueResult.REQUEUED -> requeued++
                 RequeueResult.DEAD_LETTERED -> {
                     deadLettered++
@@ -51,7 +53,10 @@ suspend fun reapOnce(redisClient: RedisClient, maxAttempts: Int): ReapResult {
             }
         }
     }
-    return ReapResult(requeued, deadLettered)
+    // Bare URLs from pre-frontier processing lists were just pushed to the legacy queue: move them on now,
+    // in the same pass. Compare-and-move per URL, so concurrent reapers never move one twice.
+    val migration = redisClient.migrateLegacyQueue()
+    return ReapResult(requeued, deadLettered, migration.moved, migration.dead)
 }
 
 suspend fun runReaper(redisClient: RedisClient, intervalMs: Long, maxAttempts: Int, metrics: CrawlerMetrics) {
@@ -59,8 +64,8 @@ suspend fun runReaper(redisClient: RedisClient, intervalMs: Long, maxAttempts: I
         try {
             val result = reapOnce(redisClient, maxAttempts)
             metrics.recordReaperRequeued(result.requeued)
-            metrics.recordDeadLettered(result.deadLettered)
-            if (result.requeued + result.deadLettered > 0) log.info("reaper recovered $result")
+            metrics.recordDeadLettered(result.deadLettered + result.legacyDead)
+            if (result != ReapResult(0, 0)) log.info("reaper recovered $result")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
