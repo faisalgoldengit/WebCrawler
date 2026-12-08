@@ -1,8 +1,13 @@
 # Read by Grafana at startup: creates the Prometheus data source automatically.
+# The dashboards refer to it by its uid ("prometheus"), so keep the uid if you rename it.
 apiVersion: 1
 datasources:
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090   # Compose service name, not localhost
     isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s            # = scrape_interval in prometheus.yml, so $__rate_interval covers 4 scrapes

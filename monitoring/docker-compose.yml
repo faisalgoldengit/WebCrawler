@@ -1,5 +1,5 @@
 # Monitoring stack for WebCrawler: Prometheus (collects metrics), Grafana (dashboards) and exporters for
-# Redis and Postgres. Run from this folder:  docker compose up -d
+# Redis and Postgres. Run from this folder:  cp .env.example .env  (set a password), then  docker compose up -d
 # Then start the API (port 8080) and up to three crawlers on your PC, each with its own METRICS_PORT:
 #   METRICS_PORT=8081 ./gradlew :crawler:run     (second: 8082, third: 8083)
 # Redis and Postgres are expected on your PC too (localhost:6379 / localhost:5432); override with the
@@ -22,9 +22,11 @@ services:
     image: grafana/grafana:13.3.1
     container_name: grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"   # this machine only
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin      # only used on first start
+      # From monitoring/.env (copy .env.example). Grafana applies it only when it creates its database;
+      # to change it later: docker exec grafana grafana cli admin reset-admin-password <new>
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in monitoring/.env}
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro   # data source and dashboards
       - grafana_data:/var/lib/grafana                         # users, preferences
