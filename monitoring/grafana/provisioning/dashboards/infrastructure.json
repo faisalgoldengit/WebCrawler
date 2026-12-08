@@ -17,20 +17,12 @@
   "templating": {
     "list": [
       {
-        "name": "datasource",
-        "label": "Data source",
-        "type": "datasource",
-        "query": "prometheus",
-        "current": {},
-        "hide": 0
-      },
-      {
         "name": "instance",
         "label": "Instance",
         "type": "query",
         "datasource": {
           "type": "prometheus",
-          "uid": "${datasource}"
+          "uid": "prometheus"
         },
         "query": {
           "query": "label_values(process_uptime_seconds{application=~\"webcrawler-.*\"}, instance)",
@@ -60,7 +52,7 @@
       "description": "pending > 0 means requests are waiting for a DB connection: the pool is saturated.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -69,7 +61,7 @@
           "legendFormat": "active {{pool}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         },
         {
@@ -78,7 +70,7 @@
           "legendFormat": "pending {{pool}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         },
         {
@@ -87,7 +79,7 @@
           "legendFormat": "max {{pool}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -130,7 +122,7 @@
       "description": "Time to get a connection from the pool.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -139,7 +131,7 @@
           "legendFormat": "{{pool}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -182,7 +174,7 @@
       "description": "Redis connections borrowed, and threads waiting for one.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -191,7 +183,7 @@
           "legendFormat": "active {{application}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         },
         {
@@ -200,7 +192,7 @@
           "legendFormat": "waiters {{application}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -243,7 +235,7 @@
       "description": "Heap in use per process.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -252,7 +244,7 @@
           "legendFormat": "{{application}} {{instance}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -295,7 +287,7 @@
       "description": "Seconds per second spent in GC pauses, and the longest recent pause.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -304,7 +296,7 @@
           "legendFormat": "time/s {{application}} {{instance}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         },
         {
@@ -313,7 +305,7 @@
           "legendFormat": "max {{application}} {{instance}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -356,7 +348,7 @@
       "description": "Memory used by Redis (frontier lists, visited set, caches).",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -365,7 +357,7 @@
           "legendFormat": "used",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         },
         {
@@ -374,7 +366,7 @@
           "legendFormat": "max",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -417,7 +409,7 @@
       "description": "Commands processed per second.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -426,7 +418,7 @@
           "legendFormat": "ops/s",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -469,7 +461,7 @@
       "description": "Backends connected per database.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -478,7 +470,7 @@
           "legendFormat": "{{datname}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
@@ -521,7 +513,7 @@
       "description": "Size of each database on disk.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "targets": [
         {
@@ -530,7 +522,7 @@
           "legendFormat": "{{datname}}",
           "datasource": {
             "type": "prometheus",
-            "uid": "${datasource}"
+            "uid": "prometheus"
           }
         }
       ],
