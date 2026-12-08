@@ -168,12 +168,6 @@ All timestamps come from Redis `TIME`, so instances never compare JVM clocks. Th
 *   **robots.txt and the first page** of a host are fetched back to back in the same slot.
 *   **Unbounded growth:** `visited:urls` and the frontier lists are never trimmed.
 
-## Upgrading from the shared-queue version
-
-*   **Stop every old-version crawler before starting the new version.** Running old and new versions together is not supported: old workers would keep taking from `crawler:queue` with the old logic.
-*   On startup (and at the end of every reaper pass) the new version moves each entry of the old `crawler:queue` into its host's frontier and adds that host to the crawl scope, one atomic compare-and-move per URL. Entries that are not valid URLs go to `crawler:dead`.
-*   URLs left in an old instance's processing list (bare URLs, no host prefix) are recovered by the reaper through the same path.
-
 ## Future Enhancements
 
 *   **Redirects through the frontier:** stop following redirects in the client and ENQUEUE the `Location` target instead, so every request to every host goes through that host's slot.

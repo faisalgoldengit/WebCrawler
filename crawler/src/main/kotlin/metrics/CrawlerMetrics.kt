@@ -7,7 +7,6 @@ import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
 import org.example.data.Claim
 import org.example.data.EnqueueResult
-import org.example.data.MigrationResult
 import org.example.data.RequeueResult
 import org.example.metrics.safeGauge
 import org.example.metrics.timeBlock
@@ -133,7 +132,7 @@ class CrawlerMetrics(
         .register(registry)
 
     private val deadLettered = Counter.builder("crawler.dead_lettered")
-        .description("URLs moved to crawler:dead (failed more than MAX_ATTEMPTS times, or malformed legacy entries)")
+        .description("URLs moved to crawler:dead (failed more than MAX_ATTEMPTS times)")
         .register(registry)
 
     private val retryResults = RequeueResult.entries.associateWith { result ->
@@ -154,13 +153,6 @@ class CrawlerMetrics(
     private val heartbeatFailures = Counter.builder("crawler.heartbeat.failures")
         .description("Heartbeats that could not be written to Redis")
         .register(registry)
-
-    private val legacyMigrated = listOf("moved", "dead").associateWith { result ->
-        Counter.builder("crawler.legacy.migrated")
-            .description("Entries of the pre-frontier crawler:queue moved into host frontiers, or dead-lettered")
-            .tag("result", result)
-            .register(registry)
-    }
 
     private val claimResults = listOf("url", "wait", "empty", "cap").associateWith { result ->
         Counter.builder("crawler.claim.result")
@@ -274,9 +266,4 @@ class CrawlerMetrics(
     fun recordDeadInstances(count: Int) = deadInstances.increment(count.toDouble())
     fun recordReaperRequeued(count: Int) = reaperRequeued.increment(count.toDouble())
     fun recordDeadLettered(count: Int = 1) = deadLettered.increment(count.toDouble())
-
-    fun recordLegacyMigrated(result: MigrationResult) {
-        legacyMigrated.getValue("moved").increment(result.moved.toDouble())
-        legacyMigrated.getValue("dead").increment(result.dead.toDouble())
-    }
 }

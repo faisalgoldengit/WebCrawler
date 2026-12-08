@@ -4,7 +4,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.example.crawler.metrics.CrawlerMetrics
-import org.example.data.MigrationResult
 import org.example.data.RedisClient
 import org.example.data.RedisKeys
 import org.example.data.RequeueResult
@@ -13,12 +12,8 @@ import kotlin.coroutines.cancellation.CancellationException
 private val log = org.slf4j.LoggerFactory.getLogger("QueueRecovery")
 
 // requeued / deadLettered: URLs recovered from dead instances' processing lists.
-// legacyMigrated / legacyDead: entries of the pre-frontier crawler:queue moved into frontiers / malformed ones.
 // deadInstances: distinct instances without a heartbeat whose processing lists this pass found.
-data class ReapResult(
-    val requeued: Int, val deadLettered: Int, val legacyMigrated: Int = 0, val legacyDead: Int = 0,
-    val deadInstances: Int = 0,
-)
+data class ReapResult(val requeued: Int, val deadLettered: Int, val deadInstances: Int = 0)
 
 // Keeps instance:<id>:alive set while this process lives. If the process dies the key expires after ttlMs
 // and the reapers of the other instances move its processing lists back to their host frontiers.
@@ -61,10 +56,7 @@ suspend fun reapOnce(redisClient: RedisClient, maxAttempts: Int): ReapResult {
             }
         }
     }
-    // Bare URLs from pre-frontier processing lists were just pushed to the legacy queue: move them on now,
-    // in the same pass. Compare-and-move per URL, so concurrent reapers never move one twice.
-    val migration = redisClient.migrateLegacyQueue()
-    return ReapResult(requeued, deadLettered, migration.moved, migration.dead, deadInstances.size)
+    return ReapResult(requeued, deadLettered, deadInstances.size)
 }
 
 suspend fun runReaper(redisClient: RedisClient, intervalMs: Long, maxAttempts: Int, metrics: CrawlerMetrics) {
@@ -75,8 +67,7 @@ suspend fun runReaper(redisClient: RedisClient, intervalMs: Long, maxAttempts: I
             metrics.recordReaperPass(System.nanoTime() - start)
             metrics.recordReaperRequeued(result.requeued)
             metrics.recordDeadInstances(result.deadInstances)
-            metrics.recordDeadLettered(result.deadLettered + result.legacyDead)
-            metrics.recordLegacyMigrated(MigrationResult(result.legacyMigrated, result.legacyDead))
+            metrics.recordDeadLettered(result.deadLettered)
             if (result != ReapResult(0, 0)) log.info("reaper recovered $result")
         } catch (e: CancellationException) {
             throw e

@@ -2,8 +2,7 @@ package org.example.data
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-// A URL in canonical form and its lower-cased host. Every URL that goes into Redis (seeds, links, legacy
-// migration) passes through normalizeUrl, so a page always has the same key and its host always the same frontier.
+// A URL in canonical form and its lower-cased host. Every URL that goes into Redis (seeds, links) passes through normalizeUrl, so a page always has the same key and its host always the same frontier.
 data class NormalizedUrl(val url: String, val host: String)
 
 // http/https only; lower-case scheme and host; default port, fragment and user-info removed; empty path -> "/".

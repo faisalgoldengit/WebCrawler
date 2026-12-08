@@ -16,7 +16,6 @@ import org.example.crawler.metrics.RobotsDecision
 import org.example.crawler.metrics.UrlResult
 import io.micrometer.core.instrument.MeterRegistry
 import org.example.data.Claim
-import org.example.data.MigrationResult
 import org.example.data.RedisClient
 import org.example.data.RedisKeys
 import org.example.data.RequeueResult
@@ -68,13 +67,6 @@ fun main() = runBlocking {
     // First heartbeat before any worker takes a URL, so no reaper can mistake this instance for a dead one.
     redisClient.heartbeat(config.instanceId, config.heartbeatTtlMs)
 
-    // URLs left in the pre-frontier shared queue go to their host frontiers (their hosts join the scope).
-    val migrated = redisClient.migrateLegacyQueue()
-    metrics.recordLegacyMigrated(migrated)
-    if (migrated != MigrationResult(0, 0)) {
-        log.info("Moved ${migrated.moved} URLs from ${RedisKeys.LEGACY_QUEUE} into host frontiers (${migrated.dead} malformed, dead-lettered)")
-        metrics.recordDeadLettered(migrated.dead)
-    }
     val seeded = redisClient.seed(config.seedUrls)
     log.info("Seeds ${config.seedUrls.map { it.url }}: ${seeded.new} new, ${seeded.duplicate} already seen")
 

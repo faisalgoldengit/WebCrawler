@@ -4,7 +4,6 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.example.data.Claim
 import org.example.data.EnqueueResult
 import org.example.data.EnqueueStatus
-import org.example.data.MigrationResult
 import org.example.data.RequeueResult
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -24,7 +23,6 @@ class CrawlerMetricsTest {
             "url", "wait", "empty", "cap",                             // claim.result
             "new", "duplicate", "out_of_scope",                        // enqueue.result
             "requeued", "dead_lettered", "not_found",                  // retry.result
-            "moved", "dead",                                           // legacy.migrated
         ),
         "source" to setOf("lru", "redis", "fetched"),
         "exception" to setOf(
@@ -46,7 +44,7 @@ class CrawlerMetricsTest {
             "crawler.robots.decision", "crawler.cooldown.capped", "crawler.release.fenced", "crawler.reaper.requeued",
             "crawler.reaper.pass.duration", "crawler.reaper.dead_instances", "crawler.dead_lettered",
             "crawler.retry.result", "crawler.leftovers.recovered", "crawler.drain.returned",
-            "crawler.heartbeat.failures", "crawler.legacy.migrated", "crawler.claim.result", "crawler.claim.duration",
+            "crawler.heartbeat.failures", "crawler.claim.result", "crawler.claim.duration",
             "crawler.claim.lateness", "crawler.domain.slot.duration", "crawler.enqueue.result",
             "crawler.worker.errors", "crawler.workers.busy", "crawler.workers.configured", "crawler.instance.info",
             "crawler.frontier.size", "crawler.domains.tracked", "crawler.domains.held", "crawler.inflight",
@@ -112,7 +110,6 @@ class CrawlerMetricsTest {
     @Test
     fun `counters move by the given amounts`() {
         metrics.recordEnqueue(EnqueueResult(listOf(EnqueueStatus.NEW, EnqueueStatus.NEW, EnqueueStatus.OUT_OF_SCOPE)))
-        metrics.recordLegacyMigrated(MigrationResult(moved = 3, dead = 1))
         metrics.recordLeftoversRecovered(2)
         metrics.recordDrainReturned(4)
         metrics.recordDeadInstances(1)
@@ -129,8 +126,6 @@ class CrawlerMetricsTest {
 
         assertEquals(2.0, counter("crawler.enqueue.result", "result", "new"))
         assertEquals(1.0, counter("crawler.enqueue.result", "result", "out_of_scope"))
-        assertEquals(3.0, counter("crawler.legacy.migrated", "result", "moved"))
-        assertEquals(1.0, counter("crawler.legacy.migrated", "result", "dead"))
         assertEquals(2.0, counter("crawler.leftovers.recovered"))
         assertEquals(4.0, counter("crawler.drain.returned"))
         assertEquals(1.0, counter("crawler.reaper.dead_instances"))

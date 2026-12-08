@@ -24,9 +24,6 @@ data class EnqueueResult(val statuses: List<EnqueueStatus>) {
     val outOfScope get() = statuses.count { it == EnqueueStatus.OUT_OF_SCOPE }
 }
 
-// Legacy crawler:queue entries moved into frontiers, and malformed ones sent to crawler:dead.
-data class MigrationResult(val moved: Int, val dead: Int)
-
 // What happened to a URL that was moved out of a processing list after a failure or crash.
 enum class RequeueResult { REQUEUED, DEAD_LETTERED, NOT_FOUND }
 

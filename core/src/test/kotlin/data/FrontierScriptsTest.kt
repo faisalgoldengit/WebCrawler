@@ -20,7 +20,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-// Redis-level tests for the per-host frontier Lua scripts (ENQUEUE, CLAIM, RELEASE, RETRY, REAP, DRAIN, MIGRATE).
+// Redis-level tests for the per-host frontier Lua scripts (ENQUEUE, CLAIM, RELEASE, RETRY, REAP, DRAIN).
 @Testcontainers
 class FrontierScriptsTest {
 
@@ -285,44 +285,6 @@ class FrontierScriptsTest {
         assertEquals(listOf("https://a.com/1"), frontier("a.com"))
         assertTrue(score("a.com") != null)
         assertEquals(0, raw.hlen(RedisKeys.ATTEMPTS))
-    }
-
-    @Test
-    fun `tab-less legacy payloads go to the legacy queue`() = runBlocking {
-        raw.lpush(p1, "https://a.com/old")
-
-        assertEquals(RequeueResult.REQUEUED, redis.reapOne(p1, maxAttempts = 3))
-        assertEquals(listOf("https://a.com/old"), raw.lrange(RedisKeys.LEGACY_QUEUE, 0, -1))
-        assertEquals("1", raw.hget(RedisKeys.ATTEMPTS, "https://a.com/old"))
-    }
-
-    // ---------- Legacy migration ----------
-
-    @Test
-    fun `migration moves bare and host-prefixed legacy entries into the right frontiers`() = runBlocking {
-        raw.lpush(RedisKeys.LEGACY_QUEUE, "https://A.com/x#frag", "stale.host\thttps://b.com/y", "not a url")
-
-        assertEquals(MigrationResult(moved = 2, dead = 1), redis.migrateLegacyQueue())
-        assertEquals(listOf("https://a.com/x"), frontier("a.com"))
-        assertEquals(listOf("https://b.com/y"), frontier("b.com"))          // host re-derived from the url
-        assertEquals(setOf("a.com", "b.com"), raw.smembers(RedisKeys.ALLOWED_HOSTS))
-        assertEquals(listOf("not a url"), raw.lrange(RedisKeys.DEAD, 0, -1))
-        assertEquals(0, raw.llen(RedisKeys.LEGACY_QUEUE))
-        assertEquals("2", raw.get(RedisKeys.FRONTIER_SIZE))
-    }
-
-    @Test
-    fun `two concurrent migrations move every url exactly once`() = runBlocking {
-        val urls = (0 until 500).map { "https://h${it % 5}.com/$it" }
-        raw.lpush(RedisKeys.LEGACY_QUEUE, *urls.toTypedArray())
-
-        val results = (1..2).map { async(Dispatchers.IO) { redis.migrateLegacyQueue() } }.awaitAll()
-
-        assertEquals(500, results.sumOf { it.moved })
-        val migrated = (0 until 5).flatMap { frontier("h$it.com") }
-        assertEquals(500, migrated.size)
-        assertEquals(urls.toSet(), migrated.toSet())
-        assertEquals("500", raw.get(RedisKeys.FRONTIER_SIZE))
     }
 
     // ---------- Heartbeat / scan (unchanged behaviour) ----------

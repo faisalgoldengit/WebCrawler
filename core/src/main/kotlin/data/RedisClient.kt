@@ -14,8 +14,6 @@ import io.micrometer.core.instrument.MeterRegistry
 import org.example.metrics.RedisMetrics
 import java.util.concurrent.ConcurrentHashMap
 
-private val log = org.slf4j.LoggerFactory.getLogger("RedisClient")
-
 // Redis key names shared by the crawler and the API (and interpolated into the Lua scripts), so no process
 // uses its own literals.
 //
@@ -29,7 +27,6 @@ private val log = org.slf4j.LoggerFactory.getLogger("RedisClient")
 //   processing(workerId)       LIST   "host\turl" the worker is handling (at most one); removed only on completion
 //   alive(instanceId)          heartbeat with a TTL; when it expires the instance's processing lists are reaped
 //   ATTEMPTS / DEAD            HASH url -> recoveries / LIST of URLs recovered more than MAX_ATTEMPTS times
-//   LEGACY_QUEUE               the pre-frontier shared queue; only drained by the migration now
 //
 // Note: FRONTIER_SIZE shares the frontier prefix, so a host literally named "size" would collide with it.
 object RedisKeys {
@@ -40,7 +37,6 @@ object RedisKeys {
     const val DOMAINS_HOLDER = "crawler:domains:holder"
     const val ALLOWED_HOSTS = "crawler:allowed_hosts"
     const val CLAIMED = "crawler:claimed"
-    const val LEGACY_QUEUE = "crawler:queue"
     const val PROCESSING_PREFIX = "crawler:processing:"
     const val PROCESSING_PATTERN = "$PROCESSING_PREFIX*"
     const val ATTEMPTS = "crawler:attempts"
@@ -201,28 +197,6 @@ class RedisClient(host: String = "localhost", port: Int = 6379, maxTotal: Int = 
     // Graceful shutdown: give everything back without counting attempts (not the URL's fault).
     suspend fun drainProcessing(processingKey: String): Int = withContext(Dispatchers.IO) {
         pool.resource.use { jedis -> (jedis.run(FrontierScripts.DRAIN, listOf(processingKey), emptyList()) as Long).toInt() }
-    }
-
-    // Moves every entry of the pre-frontier crawler:queue into its host frontier, one compare-and-move per URL:
-    // read the tail, normalise it here (Lua can't), and let MIGRATE_ONE pop it only if it is still the tail.
-    // Accepts bare URLs and "host\turl" payloads (the host is re-derived from the URL). Malformed entries go to
-    // DEAD in the same atomic step, so they can never block the tail. Safe to run from several instances at once.
-    suspend fun migrateLegacyQueue(): MigrationResult = withContext(Dispatchers.IO) {
-        pool.resource.use { jedis ->
-            var moved = 0
-            var dead = 0
-            while (true) {
-                val tail = jedis.lindex(RedisKeys.LEGACY_QUEUE, -1) ?: break
-                val target = normalizeUrl(tail.substringAfter('\t'))
-                val args = listOf(tail, target?.host ?: "", target?.url ?: "")
-                when (jedis.run(FrontierScripts.MIGRATE_ONE, emptyList(), args) as Long) {
-                    1L -> moved++
-                    2L -> { dead++; log.warn("Malformed legacy queue entry moved to ${RedisKeys.DEAD}: ${tail.take(200)}") }
-                    // 0: the tail changed under us (another migrator); read it again
-                }
-            }
-            MigrationResult(moved, dead)
-        }
     }
 
     suspend fun heartbeat(instanceId: String, ttlMs: Long) = withContext(Dispatchers.IO) {

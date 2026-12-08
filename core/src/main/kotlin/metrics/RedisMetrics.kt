@@ -19,7 +19,7 @@ class RedisMetrics(registry: MeterRegistry, poolActive: () -> Int, poolIdle: () 
     // Every frontier operation. "ack" is a MULTI/EXEC, not a Lua script, but it is timed the same way.
     enum class Script(val tag: String) {
         ENQUEUE("enqueue"), CLAIM("claim"), RELEASE("release"), ACK("ack"),
-        RETRY("retry"), REAP("reap"), DRAIN("drain"), MIGRATE("migrate"),
+        RETRY("retry"), REAP("reap"), DRAIN("drain"),
     }
 
     private val durations = Script.entries.associateWith { script ->

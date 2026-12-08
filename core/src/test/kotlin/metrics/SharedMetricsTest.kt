@@ -29,8 +29,8 @@ class SharedMetricsTest {
         RedisMetrics(registry, { 3 }, { 2 }, { 1 })
 
         val scripts = registry.find("crawler.redis.script.duration").timers().map { it.id.getTag("script") }.toSet()
-        assertEquals(setOf("enqueue", "claim", "release", "ack", "retry", "reap", "drain", "migrate"), scripts)
-        assertEquals(8, registry.find("crawler.redis.script.errors").counters().size)
+        assertEquals(setOf("enqueue", "claim", "release", "ack", "retry", "reap", "drain"), scripts)
+        assertEquals(7, registry.find("crawler.redis.script.errors").counters().size)
         assertEquals(3.0, registry.get("redis.pool.active").gauge().value())
         assertEquals(2.0, registry.get("redis.pool.idle").gauge().value())
         assertEquals(1.0, registry.get("redis.pool.waiters").gauge().value())

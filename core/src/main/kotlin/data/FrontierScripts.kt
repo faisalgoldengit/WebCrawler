@@ -20,14 +20,14 @@ internal object FrontierScripts {
     private val PRELUDE = """
         local FRONTIER, READY, HOLDER = '${RedisKeys.FRONTIER_PREFIX}', '${RedisKeys.DOMAINS_READY}', '${RedisKeys.DOMAINS_HOLDER}'
         local ALLOWED, SIZE, CLAIMED = '${RedisKeys.ALLOWED_HOSTS}', '${RedisKeys.FRONTIER_SIZE}', '${RedisKeys.CLAIMED}'
-        local VISITED, ATTEMPTS, DEAD, LEGACY = '${RedisKeys.VISITED}', '${RedisKeys.ATTEMPTS}', '${RedisKeys.DEAD}', '${RedisKeys.LEGACY_QUEUE}'
+        local VISITED, ATTEMPTS, DEAD = '${RedisKeys.VISITED}', '${RedisKeys.ATTEMPTS}', '${RedisKeys.DEAD}'
 
         local function now_ms()
           local t = redis.call('TIME')
           return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
         end
 
-        -- Push without the visited check (requeue paths and migration). ZADD NX: a held or cooling-down host
+        -- Push without the visited check (requeue paths). ZADD NX: a held or cooling-down host
         -- keeps its future score; a host that is not tracked becomes ready now.
         local function force_enqueue(host, url, now)
           redis.call('LPUSH', FRONTIER .. host, url)
@@ -35,22 +35,21 @@ internal object FrontierScripts {
           redis.call('ZADD', READY, 'NX', now, host)
         end
 
-        -- "host\turl" -> host, url. A payload without a tab is a bare URL from the pre-frontier version.
+        -- "host\turl" -> host, url.
         local function split(p)
           local i = string.find(p, '\t', 1, true)
-          if i then return string.sub(p, 1, i - 1), string.sub(p, i + 1) end
-          return nil, p
+          return string.sub(p, 1, i - 1), string.sub(p, i + 1)
         end
 
-        -- Counts the attempt (keyed by url), dead-letters past max, otherwise back to the host frontier
-        -- (or to the legacy queue for a bare URL, which the migration then moves). 1 = requeued, 2 = dead.
+        -- Counts the attempt (keyed by url), dead-letters past max, otherwise back to the host frontier.
+        -- 1 = requeued, 2 = dead.
         local function requeue_or_dead(payload, max)
           local host, url = split(payload)
           if redis.call('HINCRBY', ATTEMPTS, url, 1) > max then
             redis.call('LPUSH', DEAD, url)
             return 2
           end
-          if host then force_enqueue(host, url, now_ms()) else redis.call('LPUSH', LEGACY, url) end
+          force_enqueue(host, url, now_ms())
           return 1
         end
     """.trimIndent()
@@ -132,23 +131,8 @@ internal object FrontierScripts {
           local p = redis.call('RPOP', KEYS[1])
           if not p then return n end
           local host, url = split(p)
-          if host then force_enqueue(host, url, now) else redis.call('LPUSH', LEGACY, url) end
+          force_enqueue(host, url, now)
           n = n + 1
         end
-    """)
-
-    // ARGV = expectedTail, host, url (host '' = malformed). Compare-and-move for the legacy migration: Lua cannot
-    // normalise URLs, so Kotlin normalises the tail it read and this pops it only if it is still the tail.
-    // 0 = the tail changed (another migrator got there first), 1 = moved, 2 = dead-lettered.
-    val MIGRATE_ONE = script(RedisMetrics.Script.MIGRATE, """
-        if redis.call('LINDEX', LEGACY, -1) ~= ARGV[1] then return 0 end
-        redis.call('RPOP', LEGACY)
-        if ARGV[2] == '' then
-          redis.call('LPUSH', DEAD, ARGV[1])
-          return 2
-        end
-        redis.call('SADD', ALLOWED, ARGV[2])
-        force_enqueue(ARGV[2], ARGV[3], now_ms())
-        return 1
     """)
 }

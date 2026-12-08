@@ -14,10 +14,8 @@ import redis.clients.jedis.JedisPooled
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertTrue
 
-// Reaper: recovers processing lists of instances without a heartbeat into their hosts' frontiers,
-// then migrates anything that landed in the legacy crawler:queue.
+// Reaper: recovers processing lists of instances without a heartbeat into their hosts' frontiers.
 @Testcontainers
 class QueueRecoveryTest {
 
@@ -104,47 +102,5 @@ class QueueRecoveryTest {
         assertEquals(1_000, queued.size)                       // no duplicates...
         assertEquals(urls.toSet(), queued.toSet())             // ...and nothing lost
         assertEquals("1000", raw.get(RedisKeys.FRONTIER_SIZE))
-    }
-
-    // ---------- legacy (pre-frontier) payloads ----------
-
-    @Test
-    fun `a bare legacy url in a dead instance's list reaches its frontier after one reaper pass`() = runBlocking {
-        raw.lpush(RedisKeys.processing("old-host-1:0"), "https://legacy.test/page")
-
-        val result = reapOnce(redis, maxAttempts = 3)
-
-        assertEquals(1, result.requeued)
-        assertEquals(1, result.legacyMigrated)
-        assertEquals(listOf("https://legacy.test/page"), frontier("legacy.test"))
-        assertTrue(raw.sismember(RedisKeys.ALLOWED_HOSTS, "legacy.test"))
-        assertEquals("1", raw.hget(RedisKeys.ATTEMPTS, "https://legacy.test/page"))
-        assertEquals(0, raw.llen(RedisKeys.LEGACY_QUEUE))
-    }
-
-    @Test
-    fun `a malformed legacy entry goes to the dead-letter list`() = runBlocking {
-        raw.lpush(RedisKeys.LEGACY_QUEUE, "https://ok.test/1", "::not a url::")
-
-        val result = reapOnce(redis, maxAttempts = 3)
-
-        assertEquals(1, result.legacyMigrated)
-        assertEquals(1, result.legacyDead)
-        assertEquals(listOf("::not a url::"), raw.lrange(RedisKeys.DEAD, 0, -1))
-        assertEquals(listOf("https://ok.test/1"), frontier("ok.test"))
-        assertEquals(0, raw.llen(RedisKeys.LEGACY_QUEUE))
-    }
-
-    @Test
-    fun `two reapers migrating the legacy queue at once move every url exactly once`() = runBlocking {
-        val urls = (0 until 500).map { "https://h${it % 5}.test/$it" }
-        raw.lpush(RedisKeys.LEGACY_QUEUE, *urls.toTypedArray())
-
-        val results = (1..2).map { async(Dispatchers.IO) { reapOnce(redis, maxAttempts = 3) } }.awaitAll()
-
-        assertEquals(500, results.sumOf { it.legacyMigrated })
-        val migrated = (0 until 5).flatMap { frontier("h$it.test") }
-        assertEquals(500, migrated.size)
-        assertEquals(urls.toSet(), migrated.toSet())
     }
 }

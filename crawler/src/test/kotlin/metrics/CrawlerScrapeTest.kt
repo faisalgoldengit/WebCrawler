@@ -25,7 +25,7 @@ class CrawlerScrapeTest {
             "crawler_reaper_requeued_total", "crawler_reaper_pass_duration_seconds_bucket",
             "crawler_reaper_dead_instances_total", "crawler_dead_lettered_total", "crawler_retry_result_total",
             "crawler_leftovers_recovered_total", "crawler_drain_returned_total", "crawler_heartbeat_failures_total",
-            "crawler_legacy_migrated_total", "crawler_claim_result_total", "crawler_claim_duration_seconds_bucket",
+            "crawler_claim_result_total", "crawler_claim_duration_seconds_bucket",
             "crawler_claim_lateness_seconds_bucket", "crawler_domain_slot_duration_seconds_bucket",
             "crawler_enqueue_result_total", "crawler_worker_errors_total", "crawler_workers_busy",
             "crawler_workers_configured", "crawler_instance_info", "crawler_frontier_size", "crawler_domains_tracked",
