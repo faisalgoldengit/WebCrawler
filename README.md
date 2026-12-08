@@ -125,8 +125,9 @@ Both processes expose Prometheus metrics: the API at `:8080/metrics`, each crawl
 Start Prometheus, Grafana, `redis_exporter` and `postgres-exporter` (they expect Redis and Postgres on your machine; see the variables at the top of the compose file):
 
 ```bash
-cd monitoring && docker compose up -d
-# Grafana http://localhost:3000 (folder "WebCrawler"), Prometheus http://localhost:9090
+cd monitoring && cp .env.example .env   # first time: set GRAFANA_ADMIN_PASSWORD in .env (git-ignored)
+docker compose up -d
+# Grafana http://localhost:3000 (user admin, folder "WebCrawler"), Prometheus http://localhost:9090
 METRICS_PORT=8081 ./gradlew :crawler:run     # second instance, in another terminal: METRICS_PORT=8082
 DB_PASSWORD=postgres ./gradlew :api:run
 k6 run -e RATE=50 -e DURATION=5m loadtest/search-test.js
@@ -134,9 +135,17 @@ k6 run -e RATE=50 -e DURATION=5m loadtest/search-test.js
 
 | Dashboard | Answers |
 |---|---|
-| **Crawler overview** | Is the crawl progressing (pages/s by outcome, frontier size)? Are **workers or hosts the bottleneck**? Compare *Workers busy vs configured* with *Claim lateness p95*: busy ≈ configured and high lateness means add workers; idle workers, mostly `wait` claims and lateness ≈ 0 mean the hosts' crawl delays are the limit. Where does a URL's time go (fetch / parse / index / slot p95)? Is anything failing (dead-lettered, reaper requeued, release fenced, worker errors)? Is Redis slow (script p95)? |
+| **Crawler overview** | Is every instance being scraped (`up`)? Is the crawl progressing (pages/s by outcome, fetch error rate, frontier size)? Are **workers or hosts the bottleneck**? Compare *Workers busy vs configured* with *Claim lateness*: busy ≈ configured and high lateness means add workers; idle workers, mostly `wait` claims and lateness ≈ 0 mean the hosts' crawl delays are the limit. Where does a URL's time go (fetch / parse / index / slot p50/p95/p99)? Is anything failing (dead-lettered, reaper requeued, release fenced, worker errors)? Is Redis slow (script p95)? |
 | **Search API** | Traffic and p50/p95/p99 latency by route and status. Is search slow **because of `count(*)`** (`search.db.count` vs `search.db.hits` p95 by number of terms)? How many searches find nothing? Which error codes are returned? |
 | **Infrastructure** | Is a **DB pool saturated** (Hikari pending > 0, acquire p95)? Redis connection waiters, JVM heap and GC pauses per process, Redis memory and ops/s, Postgres connections and database size. |
+
+### Grafana
+
+Grafana runs in the same compose file as Prometheus and listens on `127.0.0.1:3000` only. Everything is provisioned from files, so there is nothing to click:
+
+*   `monitoring/grafana/provisioning/datasources/prometheus.yml`: the Prometheus data source (default, uid `prometheus`, URL `http://prometheus:9090`). Every dashboard panel refers to it by that uid.
+*   `monitoring/grafana/provisioning/dashboards/*.json`: the dashboards. `crawler-overview.json` is the crawler dashboard, with rows for Instances (`up` per scrape target), Throughput, Latency (p50/p95/p99), Workers and frontier, Errors and recovery, robots.txt, and Process. Edit the JSON files, not the UI: Grafana re-reads them every 30 s and does not save UI changes to provisioned dashboards.
+*   `GRAFANA_ADMIN_PASSWORD` in `monitoring/.env` only applies when Grafana creates its database (first start). To change it later: `docker exec grafana grafana cli admin reset-admin-password <new>`.
 
 `monitoring/prometheus/alerts.yml` defines alerts (visible at http://localhost:9090/alerts; there is no Alertmanager). They cover URLs being dead-lettered, no URL claimed for 5 minutes while the frontier has work (and the page cap is not the reason), index errors, heartbeat failures, Hikari connections pending for over a minute, and fenced releases.
 
