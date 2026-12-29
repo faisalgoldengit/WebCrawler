@@ -43,10 +43,35 @@ Before running the crawler, ensure you have the following services running local
     ```
 
 3.  **Run the crawler:**
-    The application entry point is `org.example.MainKt`. Flyway will automatically run the initial migration (`V1__create_pages.sql`) to set up the `pages` table and GIN index.
+    The application entry point is `org.example.MainKt` in the `:crawler` module. Flyway will automatically run the initial migration (`V1__create_pages.sql`) to set up the `pages` table and GIN index.
     ```bash
-    ./gradlew run
+    ./gradlew :crawler:run
     ```
+
+## Modules
+
+| Module     | What it contains |
+|------------|------------------|
+| `:core`    | `Config`, robots.txt models/parser, `RedisClient`, `DatabaseFactory` (Hikari + Flyway + Exposed), `PageRepository`, SQL migrations |
+| `:crawler` | The crawler process: `Main.kt` (workers), `RobotsTxtService`, HTML fetching/parsing. Depends on `:core` |
+| `:api`     | Ktor (Netty) HTTP server, run as a separate process. Reads pages from Postgres, pushes seeds to Redis. Depends on `:core` |
+
+## HTTP API
+
+```bash
+DB_PASSWORD=postgres ./gradlew :api:run      # listens on 0.0.0.0:8080
+```
+
+Env vars: `API_HOST` (0.0.0.0), `API_PORT` (8080), `DB_POOL_SIZE` (10), plus the crawler's `DB_URL`, `DB_USER`, `DB_PASSWORD` (required), `REDIS_HOST`, `REDIS_PORT`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET  | `/health` | `{"status":"UP"}`; doesn't touch the DB |
+| GET  | `/api/v1/search?q=love&limit=10&offset=0` | Postgres full-text search (`plainto_tsquery`, ranked, with highlighted snippet). `limit` 1–100, default 10 |
+| GET  | `/api/v1/stats` | `pagesIndexed`, `queueLength`, `visitedUrls` |
+| POST | `/api/v1/seeds` | Body `{"urls":["https://..."]}` (1–100 http(s) URLs). Returns **202** with `accepted` / `alreadySeen` |
+
+Every error is JSON: `{"error":"validation_failed","message":"...","details":["..."]}`.
     *Note: The crawler is currently hardcoded to seed from `https://quotes.toscrape.com/` and limits itself to 1,000 pages or a 10-second idle timeout.*
 
 ## Architecture Overview

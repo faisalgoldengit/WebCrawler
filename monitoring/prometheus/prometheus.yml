@@ -1,0 +1,14 @@
+# Read by Prometheus: what to scrape and how often.
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: webcrawler-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['host.docker.internal:8080']
+
+  - job_name: webcrawler-crawler
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['host.docker.internal:8081']

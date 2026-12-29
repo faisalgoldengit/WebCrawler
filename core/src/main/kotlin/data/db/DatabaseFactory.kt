@@ -11,6 +11,12 @@ object DatabaseFactory {
     lateinit var db: Database
         private set
     private lateinit var ds: HikariDataSource
+
+    // The shared HikariCP pool. Exposed uses it through `db`; code that wants plain JDBC
+    // (e.g. the API's full-text search) borrows connections from the same pool via this.
+    val dataSource: HikariDataSource
+        get() = ds
+
     fun init(jdbcUrl: String, user: String, password: String, maxPool: Int = 20) {
         ds = HikariDataSource(HikariConfig().apply {
             this.jdbcUrl = jdbcUrl
